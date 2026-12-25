@@ -1,0 +1,28 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "OpenOCD (ATK-WLDBG)",
+            "type": "cortex-debug",
+            "request": "launch",
+            "cwd": "${workspaceFolder}",
+            "executable": "${workspaceFolder}/build/Debug/dolphin_arm.elf",
+            "servertype": "openocd",
+            "serverpath": "E:/APP/openocd/OpenOCD-20260121-0.12.0/bin/openocd.exe",
+            "gdbPath": "E:/APP/STM32cubeclt/STM32CubeCLT_1.22.0/GNU-tools-for-STM32/bin/arm-none-eabi-gdb.exe",
+            "configFiles": [
+                "interface/cmsis-dap.cfg",
+                "target/stm32h7x.cfg"
+            ],
+            "searchDir": [
+                "E:/APP/openocd/OpenOCD-20260121-0.12.0/share/openocd/scripts"
+            ],
+            "openOCDLaunchCommands": [
+                "adapter speed 500"
+            ],
+            "device": "STM32H723VG",
+            "runToEntryPoint": "main",
+            "preLaunchTask": "build"
+        }
+    ]
+}

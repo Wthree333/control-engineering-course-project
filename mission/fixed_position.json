@@ -1,0 +1,52 @@
+{
+  "frame_id": "odom",
+  "status": "fixed_baseline",
+  "source": {
+    "scan_csv": "Test/fixed_position_scan.csv",
+    "captured_local_time": "2026-12-23T22:38:44",
+    "odom_at_capture": {
+      "x": 0.0,
+      "y": 0.0,
+      "z": 0.0,
+      "yaw": 0.0
+    }
+  },
+  "robot_position_odom": {
+    "x": 0.0,
+    "y": 0.0,
+    "yaw_rad": 0.0
+  },
+  "lidar_position_odom": {
+    "x": 0.04,
+    "y": 0.0
+  },
+  "pedestal_odom": {
+    "center_x": 0.250613,
+    "center_y": -0.033327,
+    "length_m": 0.155,
+    "width_m": 0.06,
+    "length_axis_yaw_rad": 1.488002
+  },
+  "pedestal_relative_robot": {
+    "forward_m": 0.250613,
+    "left_m": -0.033327,
+    "right_m": 0.033327
+  },
+  "pedestal_relative_lidar": {
+    "forward_m": 0.210613,
+    "left_m": -0.033327,
+    "right_m": 0.033327
+  },
+  "fit": {
+    "method": "front plane fit plus known 60 mm pedestal depth",
+    "point_count": 32,
+    "face_x_m": 0.220716,
+    "face_y_midpoint_m": -0.030846,
+    "observed_face_span_m": 0.14513,
+    "expected_length_m": 0.155,
+    "span_error_m": -0.00987,
+    "plane_slope_dx_dy": 0.082984,
+    "face_residual_rmse_m": 0.000758,
+    "face_yaw_deg": 85.256
+  }
+}

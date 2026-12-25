@@ -1,0 +1,24 @@
+# 本地环境与含网络信息的备份（不发布）
+wifi_profile_backup/
+树莓派远程连接上手指南.md
+
+# NoMachine 安装包及拆分文件
+nomachine*.exe
+nomachine*.part*
+nomachine_parts/
+nomachine-parts/
+
+# Python 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# STM32 固件构建产物
+dolphin_arm/build/
+
+# 编辑器与系统临时文件
+.DS_Store
+Thumbs.db
+*.tmp

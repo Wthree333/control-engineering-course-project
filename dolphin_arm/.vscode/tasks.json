@@ -1,0 +1,54 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "build",
+            "type": "process",
+            "command": "E:/APP/STM32cubeclt/STM32CubeCLT_1.22.0/CMake/bin/cmake.exe",
+            "args": ["--build", "build/Debug"],
+            "options": {
+                "cwd": "${workspaceFolder}",
+                "env": {
+                    "PATH": "E:/APP/STM32cubeclt/STM32CubeCLT_1.22.0/GNU-tools-for-STM32/bin;E:/APP/STM32cubeclt/STM32CubeCLT_1.22.0/Ninja/bin;E:/APP/STM32cubeclt/STM32CubeCLT_1.22.0/CMake/bin;${env:PATH}"
+                }
+            },
+            "group": "build",
+            "problemMatcher": ["$gcc"]
+        },
+        {
+            "label": "flash",
+            "type": "process",
+            "command": "E:/APP/openocd/OpenOCD-20260121-0.12.0/bin/openocd.exe",
+            "args": [
+                "-f", "interface/cmsis-dap.cfg",
+                "-f", "target/stm32h7x.cfg",
+                "-c", "adapter speed 500",
+                "-c", "program build/Debug/dolphin_arm.elf verify reset exit"
+            ],
+            "options": { "cwd": "${workspaceFolder}" },
+            "group": "build",
+            "problemMatcher": []
+        },
+        {
+            "label": "build+flash",
+            "dependsOn": ["build"],
+            "dependsOrder": "sequence",
+            "type": "process",
+            "command": "E:/APP/openocd/OpenOCD-20260121-0.12.0/bin/openocd.exe",
+            "args": [
+                "-f", "interface/cmsis-dap.cfg",
+                "-f", "target/stm32h7x.cfg",
+                "-c", "adapter speed 500",
+                "-c", "program build/Debug/dolphin_arm.elf verify reset exit"
+            ],
+            "options": { "cwd": "${workspaceFolder}" },
+            "group": { "kind": "build", "isDefault": true },
+            "problemMatcher": [],
+            "presentation": {
+                "reveal": "always",
+                "panel": "shared",
+                "clear": true
+            }
+        }
+    ]
+}
