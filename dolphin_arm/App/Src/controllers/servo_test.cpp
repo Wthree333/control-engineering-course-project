@@ -81,22 +81,6 @@ static JointId cur_joint(void)
   return TEST_ORDER[s_step];
 }
 
-static float joint_origin(JointId id)
-{
-  switch (id) {
-    case JOINT_A:
-      return ORIGIN_A;
-    case JOINT_B:
-      return ORIGIN_B;
-    case JOINT_C:
-      return ORIGIN_C;
-    case JOINT_G:
-      return ORIGIN_G;
-    default:
-      return ORIGIN_A;
-  }
-}
-
 /*
  * 从 em_config 的关节限位反推这一轴的舵机角安全行程，两端各留余量。
  * A 和 G 有减速比，关节角 != 舵机角；B 是 1:1；C 的限位随 B 变，
@@ -318,9 +302,4 @@ void servo_selftest_task(void)
 bool servo_selftest_done(void)
 {
   return s_phase == PH_DONE;
-}
-
-uint8_t servo_selftest_step(void)
-{
-  return s_step;
 }

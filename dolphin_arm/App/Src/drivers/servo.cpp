@@ -1,5 +1,4 @@
 #include "drivers/servo.hpp"
-#include "kinematics/em_alg.hpp"
 #include "drivers/pot.hpp" /* POT_ENABLE：PA2 做 ADC 时不能输出 G 轴 PWM */
 #include "main.h"
 #include <math.h>
@@ -83,10 +82,8 @@ static uint32_t pwm_config_50hz(TIM_HandleTypeDef *htim)
   return tick;
 }
 
-static void pwm_write_us(JointId id, uint32_t us)
+static uint32_t clamp_pulse_us(JointId id, uint32_t us)
 {
-  ServoChannel *ch = &s_ch[id];
-
   uint32_t min_us = SERVO_MIN_US;
   uint32_t max_us = SERVO_MAX_US;
   switch (id) {
@@ -116,7 +113,13 @@ static void pwm_write_us(JointId id, uint32_t us)
     if (us > hi)
       us = hi;
   }
+  return us;
+}
 
+static void pwm_write_us(JointId id, uint32_t us)
+{
+  ServoChannel *ch = &s_ch[id];
+  us = clamp_pulse_us(id, us);
   uint32_t ccr = (uint32_t)(((uint64_t)us * s_tick_hz[id] + 500000ULL) / 1000000ULL);
   __HAL_TIM_SET_COMPARE(ch->htim, ch->channel, ccr);
 }
@@ -130,34 +133,7 @@ uint32_t servo_calibrated_pulse_us(JointId id, float deg)
 
   float requested = servo_model_deg_to_us(id, deg);
   uint32_t us = requested > 0.0f ? (uint32_t)(requested + 0.5f) : 0U;
-
-  uint32_t min_us = SERVO_MIN_US;
-  uint32_t max_us = SERVO_MAX_US;
-  switch (id) {
-    case JOINT_B:
-      min_us = (uint32_t)CAL_B_MIN_US;
-      max_us = (uint32_t)CAL_B_MAX_US;
-      break;
-    case JOINT_C:
-      min_us = (uint32_t)CAL_C_MIN_US;
-      max_us = (uint32_t)CAL_C_MAX_US;
-      break;
-    default:
-      break;
-  }
-  if (us < min_us)
-    us = min_us;
-  if (us > max_us)
-    us = max_us;
-  if (s_guard) {
-    uint32_t lo = min_us + GUARD_US[id];
-    uint32_t hi = max_us - GUARD_US[id];
-    if (us < lo)
-      us = lo;
-    if (us > hi)
-      us = hi;
-  }
-  return us;
+  return clamp_pulse_us(id, us);
 }
 
 void servo_init(void)
@@ -308,36 +284,9 @@ float servo_get_angle(JointId id)
   return s_ch[id].angle;
 }
 
-float servo_get_target(JointId id)
-{
-  return s_ch[id].target;
-}
-
 bool servo_in_position(JointId id)
 {
   return fabsf(s_ch[id].target - s_ch[id].angle) < 0.05f;
-}
-
-bool servo_set_targets(float a, float b, float c, float g)
-{
-  if (!alg_check_angles(a, b, c))
-    return false;
-  if (!isfinite(g) || g < LIMIT_G_MIN || g > LIMIT_G_MAX)
-    return false;
-
-  servo_set_target(JOINT_A, a);
-  servo_set_target(JOINT_B, b);
-  servo_set_target(JOINT_C, c);
-  servo_set_target(JOINT_G, g);
-  return true;
-}
-
-void servo_home(void)
-{
-  servo_set_target(JOINT_A, ORIGIN_A);
-  servo_set_target(JOINT_B, ORIGIN_B);
-  servo_set_target(JOINT_C, ORIGIN_C);
-  servo_set_target(JOINT_G, ORIGIN_G);
 }
 
 /*

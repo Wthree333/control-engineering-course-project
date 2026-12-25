@@ -24,6 +24,7 @@ from mecanum_mission_core import (
     ray_rectangle_distance,
     translation_blocked,
     validate_arm_command,
+    world_to_body,
     wrap_angle,
 )
 
@@ -108,12 +109,7 @@ def simulate_scan(
         local_angle = index * increment
         nearest = background
         for center_x, center_y, length, width, yaw in rectangles:
-            dx = center_x - sensor_pose.x
-            dy = center_y - sensor_pose.y
-            c = math.cos(sensor_pose.yaw)
-            s = math.sin(sensor_pose.yaw)
-            local_x = c * dx + s * dy
-            local_y = -s * dx + c * dy
+            local_x, local_y = world_to_body(sensor_pose, center_x, center_y)
             distance = ray_rectangle_distance(
                 local_x,
                 local_y,
@@ -140,22 +136,31 @@ def navigate(
     yaw_tolerance=None,
     safety_distance=None,
     metrics=None,
+    direct=False,
 ):
     nav = config["navigation"]
     allow_lateral = bool(nav.get("allow_lateral_motion", True))
     max_linear = nav["max_linear"] if max_linear is None else max_linear
-    max_angular = nav["max_angular"] if max_angular is None else max_angular
+    if direct:
+        max_angular = min(0.20, float(nav["max_angular"]))
+        yaw_tolerance = 0.035 if yaw_tolerance is None else yaw_tolerance
+        lookahead = min(0.10, float(nav["lookahead"]))
+        max_steps = 500
+    else:
+        max_angular = nav["max_angular"] if max_angular is None else max_angular
+        yaw_tolerance = nav["yaw_tolerance"] if yaw_tolerance is None else yaw_tolerance
+        lookahead = nav["lookahead"]
+        max_steps = 900
     goal_tolerance = (
         nav["goal_tolerance"] if goal_tolerance is None else goal_tolerance
     )
-    yaw_tolerance = nav["yaw_tolerance"] if yaw_tolerance is None else yaw_tolerance
     lidar = config["lidar"]
     safety_distance = (
         float(nav["safety_distance"])
         if safety_distance is None
         else float(safety_distance)
     )
-    grid = OccupancyGrid(
+    grid = None if direct else OccupancyGrid(
         nav["map_min_x"],
         nav["map_max_x"],
         nav["map_min_y"],
@@ -163,36 +168,36 @@ def navigate(
         nav["resolution"],
         nav["robot_radius"] + nav["safety_margin"],
     )
-    planner = AStarPlanner(grid)
+    planner = None if direct else AStarPlanner(grid)
     follower = HolonomicFollower()
     dt = 0.10
-    path = None
+    path = [(pose.x, pose.y), (goal.x, goal.y)] if direct else None
 
-    for _ in range(900):
+    for _ in range(max_steps):
         ranges, angle_min, increment = simulate_scan(
             pose,
             rectangles,
             forward_offset=float(lidar["forward_offset"]),
             left_offset=float(lidar["left_offset"]),
         )
-        blocked = grid.blocked_from_scan(
-            pose,
-            ranges,
-            angle_min,
-            increment,
-            float(lidar["forward_offset"]),
-            float(lidar["scan_range_min"]),
-            float(lidar["scan_range_max"]),
-        )
-        blocked = filter_blocked_cells(
-            grid,
-            blocked,
-            pose,
-            float(nav.get("start_clearance_m", 0.0)),
-            goal=goal,
-            goal_clearance=allow_goal_clearance,
-        )
         if path is None:
+            blocked = grid.blocked_from_scan(
+                pose,
+                ranges,
+                angle_min,
+                increment,
+                float(lidar["forward_offset"]),
+                float(lidar["scan_range_min"]),
+                float(lidar["scan_range_max"]),
+            )
+            blocked = filter_blocked_cells(
+                grid,
+                blocked,
+                pose,
+                float(nav.get("start_clearance_m", 0.0)),
+                goal=goal,
+                goal_clearance=allow_goal_clearance,
+            )
             path = planner.plan((pose.x, pose.y), (goal.x, goal.y), blocked)
             if path is None:
                 raise RuntimeError(
@@ -205,10 +210,11 @@ def navigate(
             goal,
             max_linear,
             max_angular,
-            nav["lookahead"],
+            lookahead,
             goal_tolerance,
             yaw_tolerance,
             allow_lateral=allow_lateral,
+            face_motion=not direct,
         )
         if done:
             return pose
@@ -221,6 +227,8 @@ def navigate(
             safety_distance,
             math.radians(float(nav["safety_half_angle_deg"])),
         ):
+            if direct:
+                raise RuntimeError("simulation: retreat path is blocked")
             path = None
             continue
 
@@ -236,6 +244,8 @@ def navigate(
             metrics, vx, vy, dt, previous_pose, pose, allow_lateral
         )
 
+    if direct:
+        raise RuntimeError("simulation: direct retreat timeout")
     raise RuntimeError(
         "simulation: navigation timeout at (%.3f, %.3f, %.1f deg), "
         "goal distance %.3f"
@@ -246,71 +256,6 @@ def navigate(
             math.hypot(pose.x - goal.x, pose.y - goal.y),
         )
     )
-
-
-def move_direct_without_turning(
-    pose,
-    goal,
-    config,
-    rectangles,
-    max_linear,
-    goal_tolerance,
-    metrics=None,
-):
-    """Translate to a known-clear retreat point while retaining arm heading."""
-    nav = config["navigation"]
-    lidar = config["lidar"]
-    allow_lateral = bool(nav.get("allow_lateral_motion", True))
-    follower = HolonomicFollower()
-    start = Pose2D(pose.x, pose.y, pose.yaw)
-    path = [(start.x, start.y), (goal.x, goal.y)]
-    dt = 0.10
-
-    for _ in range(500):
-        ranges, angle_min, increment = simulate_scan(
-            pose,
-            rectangles,
-            forward_offset=float(lidar["forward_offset"]),
-            left_offset=float(lidar["left_offset"]),
-        )
-        vx, vy, wz, done = follower.command(
-            pose,
-            path,
-            goal,
-            max_linear,
-            min(0.20, float(nav["max_angular"])),
-            min(0.10, float(nav["lookahead"])),
-            goal_tolerance,
-            0.035,
-            allow_lateral=allow_lateral,
-            face_motion=False,
-        )
-        if done:
-            return pose
-        if translation_blocked(
-            ranges,
-            angle_min,
-            increment,
-            vx,
-            vy,
-            float(nav["safety_distance"]),
-            math.radians(float(nav["safety_half_angle_deg"])),
-        ):
-            raise RuntimeError("simulation: retreat path is blocked")
-
-        previous_pose = pose
-        c = math.cos(pose.yaw)
-        s = math.sin(pose.yaw)
-        pose = Pose2D(
-            pose.x + (c * vx - s * vy) * dt,
-            pose.y + (s * vx + c * vy) * dt,
-            wrap_angle(pose.yaw + wz * dt),
-        )
-        add_motion_metrics(
-            metrics, vx, vy, dt, previous_pose, pose, allow_lateral
-        )
-
-    raise RuntimeError("simulation: direct retreat timeout")
 
 
 def scan_for_fixed_pedestal(pose, rectangles, config, label):
@@ -521,7 +466,6 @@ def main():
         safety_distance=float(fixed["approach_safety_distance_m"]),
         metrics=phase_metrics,
     )
-    pose = Pose2D(pose.x, pose.y, pose.yaw)
     print(
         "PHASE 3 approach passed at (%.3f, %.3f, %.1f deg), "
         "max lateral speed %.3f m/s"
@@ -555,7 +499,7 @@ def main():
         pose.yaw,
     )
     phase_metrics = new_metrics()
-    pose = move_direct_without_turning(
+    pose = navigate(
         pose,
         retreat_goal,
         config,
@@ -563,6 +507,7 @@ def main():
         max_linear=min(0.05, float(nav["max_linear"])),
         goal_tolerance=float(fixed["retreat_tolerance_m"]),
         metrics=phase_metrics,
+        direct=True,
     )
     pedestal_distance = math.hypot(pose.x - float(fixed["x"]), pose.y - float(fixed["y"]))
     if pedestal_distance <= float(nav["robot_radius"]) + float(nav["safety_margin"]):

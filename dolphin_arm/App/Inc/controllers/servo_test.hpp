@@ -28,6 +28,3 @@ void servo_selftest_task(void);
 
 /* 本次测试全部完成后返回 true */
 bool servo_selftest_done(void);
-
-/* 当前测到第几个（0=A, 1=B, 2=C, 3=G），调试观察用 */
-uint8_t servo_selftest_step(void);

@@ -390,8 +390,3 @@ bool pick_place_ok(void)
 {
   return phase == DONE && !aborting;
 }
-
-uint8_t pick_place_step(void)
-{
-  return index_now;
-}

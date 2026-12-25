@@ -127,6 +127,22 @@ constexpr auto ORIGIN_B = B_CAL_RESET_DEG;
 constexpr auto ORIGIN_C = C_CAL_MIN_DEG;
 constexpr auto ORIGIN_G = 0.0f;
 
+constexpr float joint_origin(JointId id)
+{
+  switch (id) {
+    case JOINT_A:
+      return ORIGIN_A;
+    case JOINT_B:
+      return ORIGIN_B;
+    case JOINT_C:
+      return ORIGIN_C;
+    case JOINT_G:
+      return ORIGIN_G;
+    default:
+      return ORIGIN_A;
+  }
+}
+
 /* 关节限位同时受运动学结构和实测脉宽范围约束。 */
 constexpr auto LIMIT_A_MIN = 0.0f;
 constexpr auto LIMIT_A_MAX = A_CAL_MAX_DEG / REDUCE_A;

@@ -222,8 +222,3 @@ void servo_calib_task(void)
     cal_report(now);
   }
 }
-
-bool servo_calib_done(void)
-{
-  return s_phase == CAL_DONE;
-}

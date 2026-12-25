@@ -38,9 +38,3 @@ constexpr auto SWEEP_GAP_MS = 1000U;
 
 void servo_sweep_init(void);
 void servo_sweep_task(void);
-
-/* 四个轴都扫完了返回 true */
-bool servo_sweep_done(void);
-
-/* 当前扫到第几个轴（0=A, 1=B, 2=C, 3=G），调试观察用 */
-uint8_t servo_sweep_step(void);

@@ -38,4 +38,3 @@
 
 void servo_calib_init(JointId joint, float speed_dps);
 void servo_calib_task(void);
-bool servo_calib_done(void);

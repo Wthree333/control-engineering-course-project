@@ -30,13 +30,9 @@ bool alg_inverse(float x, float y, float z, float *as, float *bs, float *cs);
 /* 关节角合法性（含 C 轴随 B 变化的限位） */
 bool alg_check_angles(float as, float bs, float cs);
 
-/* 坐标是否可达（先逆解再查限位） */
-bool alg_check_reachable(float x, float y, float z);
-
 /* 夹爪开口宽度 mm <-> 夹爪舵机角 */
 float alg_gripper_open_mm(float gs);
 float alg_gripper_servo_deg(float open_mm);
 
 /* 关节角换算 */
 float alg_joint_a(float as);
-float alg_joint_c(float bs, float cs);

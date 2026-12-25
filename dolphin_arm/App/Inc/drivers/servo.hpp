@@ -43,14 +43,7 @@ void servo_set_output_guard(bool on);
 void servo_set_target(JointId id, float deg);
 void servo_set_speed(JointId id, float deg_per_s);
 float servo_get_angle(JointId id);
-float servo_get_target(JointId id);
 bool servo_in_position(JointId id);
-
-/* 四轴一起设目标，越界返回 false 且不下发 */
-bool servo_set_targets(float a, float b, float c, float g);
-
-/* 全部回装配原点 */
-void servo_home(void);
 
 /* 周期任务，建议在主循环里每 5ms 调一次（或丢进 5ms 定时器中断） */
 void servo_task(void);

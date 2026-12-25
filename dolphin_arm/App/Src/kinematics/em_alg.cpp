@@ -26,11 +26,6 @@ float alg_joint_a(float as)
   return as / REDUCE_A;
 }
 
-float alg_joint_c(float bs, float cs)
-{
-  return bs + cs - ANG_C0;
-}
-
 bool alg_forward(float as, float bs, float cs, ArmVec3 *out)
 {
   if (out == nullptr) {
@@ -110,12 +105,6 @@ bool alg_check_angles(float as, float bs, float cs)
     return false;
   }
   return true;
-}
-
-bool alg_check_reachable(float x, float y, float z)
-{
-  float as, bs, cs;
-  return alg_inverse(x, y, z, &as, &bs, &cs);
 }
 
 float alg_gripper_open_mm(float gs)

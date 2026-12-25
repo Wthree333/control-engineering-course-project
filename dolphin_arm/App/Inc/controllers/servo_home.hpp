@@ -34,9 +34,3 @@
 
 void servo_home_init(float speed_dps);
 void servo_home_task(void);
-
-/* 四个关节都到位了返回 true */
-bool servo_home_done(void);
-
-/* 当前正在移动第几个关节（0~3，对应 JointId），用于调试观察 */
-JointId servo_home_current(void);

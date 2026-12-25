@@ -21,9 +21,11 @@ from mecanum_mission_core import (  # noqa: E402
     DEFAULT_CONFIG_PATH,
     Pose2D,
     RectangleDetector,
+    body_to_world,
     laser_point_to_odom,
     load_mission_config,
     quat_to_yaw,
+    rotate_local_vector,
     wrap_angle,
 )
 
@@ -103,10 +105,25 @@ def _make_detector(config: dict) -> RectangleDetector:
     )
 
 
-def _rotate(x: float, y: float, yaw: float) -> Tuple[float, float]:
-    c = math.cos(yaw)
-    s = math.sin(yaw)
-    return c * x - s * y, s * x + c * y
+def _scan_to_body_points(
+    aggregate: Sequence[float],
+    angle_min: float,
+    angle_increment: float,
+    forward_offset: float,
+    left_offset: float,
+) -> List[Tuple[float, float]]:
+    points = []
+    for index, distance in enumerate(aggregate):
+        if not math.isfinite(distance):
+            continue
+        angle = angle_min + index * angle_increment
+        points.append(
+            (
+                distance * math.cos(angle) + forward_offset,
+                distance * math.sin(angle) + left_offset,
+            )
+        )
+    return points
 
 
 def cmd_scan_diag(args: argparse.Namespace) -> int:
@@ -187,17 +204,12 @@ def cmd_capture_audit(args: argparse.Namespace) -> int:
 
     forward_offset = float(lidar["forward_offset"])
     left_offset = float(lidar["left_offset"])
-    points = []
-    for index, distance in enumerate(aggregate):
-        if not math.isfinite(distance):
-            continue
-        angle = angle_min + index * angle_increment
-        points.append(
-            [
-                distance * math.cos(angle) + forward_offset,
-                distance * math.sin(angle) + left_offset,
-            ]
+    points = [
+        list(point)
+        for point in _scan_to_body_points(
+            aggregate, angle_min, angle_increment, forward_offset, left_offset
         )
+    ]
 
     candidates = []
     for item in detector.detect_all(aggregate, angle_min, angle_increment):
@@ -276,17 +288,9 @@ def cmd_capture_fixed_pose(args: argparse.Namespace) -> int:
     pose, scans = _collect_ros_scans("capture_fixed_pose", args.frames, need_odom=True)
     angle_min, angle_increment, aggregate = _aggregate_min_ranges(scans)
 
-    body_points = []
-    for index, distance in enumerate(aggregate):
-        if not math.isfinite(distance):
-            continue
-        angle = angle_min + index * angle_increment
-        body_points.append(
-            (
-                distance * math.cos(angle) + forward_offset,
-                distance * math.sin(angle) + left_offset,
-            )
-        )
+    body_points = _scan_to_body_points(
+        aggregate, angle_min, angle_increment, forward_offset, left_offset
+    )
 
     selected = [
         point
@@ -330,12 +334,9 @@ def cmd_capture_fixed_pose(args: argparse.Namespace) -> int:
     residuals = [point[0] - (slope * point[1] + intercept) for point in inliers]
     rmse = math.sqrt(sum(r * r for r in residuals) / len(residuals))
 
-    c = math.cos(pose["yaw"])
-    s = math.sin(pose["yaw"])
-    lidar_x = pose["x"] + c * forward_offset - s * left_offset
-    lidar_y = pose["y"] + s * forward_offset + c * left_offset
-    pedestal_odom_x = pose["x"] + c * center_x - s * center_y
-    pedestal_odom_y = pose["y"] + s * center_x + c * center_y
+    pose_2d = Pose2D(pose["x"], pose["y"], pose["yaw"])
+    lidar_x, lidar_y = body_to_world(pose_2d, forward_offset, left_offset)
+    pedestal_odom_x, pedestal_odom_y = body_to_world(pose_2d, center_x, center_y)
     pedestal_odom_yaw = wrap_angle(pose["yaw"] + face_yaw)
 
     result = {
@@ -514,7 +515,7 @@ def _rectangle_polygon(center_x: float, center_y: float, yaw: float, length: flo
         (length / 2.0, width / 2.0),
         (-length / 2.0, width / 2.0),
     ):
-        rx, ry = _rotate(x, y, yaw)
+        rx, ry = rotate_local_vector(x, y, yaw)
         corners.append((center_x + rx, center_y + ry))
     return np.asarray(corners)
 
@@ -525,7 +526,6 @@ def cmd_plot_audit(args: argparse.Namespace) -> int:
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     import numpy as np
-    from matplotlib.lines import Line2D
     from matplotlib.patches import Circle
 
     with open(args.input, "r", encoding="utf-8") as handle:
@@ -543,7 +543,7 @@ def cmd_plot_audit(args: argparse.Namespace) -> int:
     pose = data["pose"]
     yaw = float(pose["yaw"])
     robot = np.asarray([float(pose["x"]), float(pose["y"])])
-    lidar_dx, lidar_dy = _rotate(
+    lidar_dx, lidar_dy = rotate_local_vector(
         float(data["lidar"]["forward_offset"]),
         float(data["lidar"]["left_offset"]),
         yaw,
@@ -622,7 +622,7 @@ def cmd_plot_audit(args: argparse.Namespace) -> int:
         label="底盘中心（odom 位姿）",
         zorder=7,
     )
-    forward = robot + np.asarray(_rotate(0.26, 0.0, yaw))
+    forward = robot + np.asarray(rotate_local_vector(0.26, 0.0, yaw))
     ax.annotate(
         "",
         xy=forward,
@@ -773,37 +773,7 @@ def cmd_plot_audit(args: argparse.Namespace) -> int:
     ax.set_ylabel("左右方向 Y / m（左为正）")
     ax.set_title("当前雷达与高台位置审核（odom 坐标系，等比例）", fontsize=12, pad=12)
 
-    handles, labels = ax.get_legend_handles_labels()
-    handles.extend(
-        [
-            Line2D(
-                [0],
-                [0],
-                marker="o",
-                linestyle="none",
-                markerfacecolor=colors["target"],
-                markeredgecolor="white",
-                markersize=7,
-                label="识别高台中心",
-            ),
-            Line2D(
-                [0],
-                [0],
-                marker="D",
-                linestyle="none",
-                markerfacecolor="white",
-                markeredgecolor=colors["fixed"],
-                markersize=7,
-                label="配置标定高台中心",
-            ),
-        ]
-    )
-    unique = {}
-    for handle, label in zip(handles, labels):
-        unique.setdefault(label, handle)
     ax.legend(
-        unique.values(),
-        unique.keys(),
         loc="upper left",
         frameon=True,
         facecolor="white",

@@ -34,22 +34,6 @@ static uint32_t s_phase_ms;
 static uint8_t s_idx;
 static float s_speed;
 
-static float joint_origin(JointId id)
-{
-  switch (id) {
-    case JOINT_A:
-      return ORIGIN_A;
-    case JOINT_B:
-      return ORIGIN_B;
-    case JOINT_C:
-      return ORIGIN_C;
-    case JOINT_G:
-      return ORIGIN_G;
-    default:
-      return 90.0f;
-  }
-}
-
 void servo_home_init(float speed_dps)
 {
   s_phase = HOME_WAIT;
@@ -116,14 +100,4 @@ void servo_home_task(void)
     default:
       break;
   }
-}
-
-bool servo_home_done(void)
-{
-  return s_phase == HOME_DONE;
-}
-
-JointId servo_home_current(void)
-{
-  return static_cast<JointId>(s_idx);
 }

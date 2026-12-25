@@ -87,9 +87,6 @@ class MecanumClosedLoop:
 
         # 目标 / 状态
         self.state = "IDLE"          # IDLE / RUNNING / DONE / BLOCKED
-        self.start_x = 0.0
-        self.start_y = 0.0
-        self.start_yaw = 0.0
         self.goal_x = 0.0            # odom 系目标位置
         self.goal_y = 0.0
         self.goal_yaw = 0.0
@@ -141,8 +138,7 @@ class MecanumClosedLoop:
         self.cur_x = msg.pose.pose.position.x
         self.cur_y = msg.pose.pose.position.y
         q = msg.pose.pose.orientation
-        (r, p, y) = euler_from_quaternion([q.x, q.y, q.z, q.w])
-        self.cur_yaw = y
+        _, _, self.cur_yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])
         self.got_odom = True
         self.last_odom_mono = time.monotonic()
 
@@ -162,16 +158,12 @@ class MecanumClosedLoop:
             dy = 0.0
         if not self.enable_rotation:
             dyaw = 0.0
-        # 记录起点
-        self.start_x = self.cur_x
-        self.start_y = self.cur_y
-        self.start_yaw = self.cur_yaw
         # 目标位置（按起始航向旋转到 odom 系）
-        c = math.cos(self.start_yaw)
-        s = math.sin(self.start_yaw)
-        self.goal_x = self.start_x + c * dx - s * dy
-        self.goal_y = self.start_y + s * dx + c * dy
-        self.goal_yaw = wrap_angle(self.start_yaw + dyaw)
+        c = math.cos(self.cur_yaw)
+        s = math.sin(self.cur_yaw)
+        self.goal_x = self.cur_x + c * dx - s * dy
+        self.goal_y = self.cur_y + s * dx + c * dy
+        self.goal_yaw = wrap_angle(self.cur_yaw + dyaw)
         # 复位 PID
         self.pid_x.reset()
         self.pid_y.reset()
@@ -288,9 +280,6 @@ class MecanumClosedLoop:
                         self.state = "DONE"
                         rospy.loginfo("到达目标，位置误差(%.3f,%.3f) 航向误差 %.2f deg" %
                                       (e_x, e_y, math.degrees(e_yaw)))
-                else:
-                    # IDLE / DONE / BLOCKED 不主动发速度
-                    pass
 
                 self.status_pub.publish(String(self.state))
                 rate.sleep()

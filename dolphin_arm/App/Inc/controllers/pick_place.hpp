@@ -54,6 +54,3 @@ bool pick_place_done(void);
 
 /* 成功返回 true；中止返回 false。只有 done 之后才有效 */
 bool pick_place_ok(void);
-
-/* 当前执行到第几步（0 起），调试观察用 */
-uint8_t pick_place_step(void);

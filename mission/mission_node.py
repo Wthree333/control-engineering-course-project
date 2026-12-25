@@ -475,9 +475,6 @@ class MissionController:
             goal_tolerance=float(fixed["retreat_tolerance_m"]),
         )
 
-    def _laser_point_to_odom(self, pose: Pose2D, x: float, y: float):
-        return laser_point_to_odom(pose, x, y, self.config["lidar"])
-
     def locate_pedestal(self) -> tuple:
         pedestal = self.config["pedestal"]
         fixed = self.config["fixed_pickup"]
@@ -511,8 +508,8 @@ class MissionController:
                 )
                 accepted_detection = None
                 for detection in detections:
-                    odom_x, odom_y = self._laser_point_to_odom(
-                        pose, detection.center_x, detection.center_y
+                    odom_x, odom_y = laser_point_to_odom(
+                        pose, detection.center_x, detection.center_y, self.config["lidar"]
                     )
                     if math.hypot(odom_x - expected_x, odom_y - expected_y) <= position_tolerance:
                         accepted_detection = detection
@@ -520,8 +517,8 @@ class MissionController:
                 if accepted_detection is not None:
                     stable = tracker.add(accepted_detection)
                     if stable is not None:
-                        stable_x, stable_y = self._laser_point_to_odom(
-                            pose, stable[0], stable[1]
+                        stable_x, stable_y = laser_point_to_odom(
+                            pose, stable[0], stable[1], self.config["lidar"]
                         )
                         stable_error = math.hypot(
                             stable_x - expected_x, stable_y - expected_y
@@ -541,14 +538,6 @@ class MissionController:
             rate.sleep()
         raise MissionAbort(
             "fixed pedestal was not confirmed inside the configured odom ROI"
-        )
-
-    def approach_pose_for_pick(self, target_x: float, target_y: float) -> Pose2D:
-        return approach_pose_for_pick(
-            target_x,
-            target_y,
-            self._destination_pose(),
-            self.config["arm"],
         )
 
     def pick_coordinates(self, pose: Pose2D, target_x: float, target_y: float) -> tuple:
@@ -767,7 +756,9 @@ class MissionController:
             )
 
             target_x, target_y, _ = self.locate_pedestal()
-            approach = self.approach_pose_for_pick(target_x, target_y)
+            approach = approach_pose_for_pick(
+                target_x, target_y, destination, arm
+            )
             self._rospy.loginfo(
                 "fixed pedestal approach pose=(%.3f, %.3f, %.1f deg)",
                 approach.x,
@@ -784,8 +775,8 @@ class MissionController:
 
             # Fine-position to the calibrated arm point before handing over control.
             refined_target_x, refined_target_y, _ = self.locate_pedestal()
-            refined_approach = self.approach_pose_for_pick(
-                refined_target_x, refined_target_y
+            refined_approach = approach_pose_for_pick(
+                refined_target_x, refined_target_y, destination, arm
             )
             self.navigate_to(
                 refined_approach,
@@ -837,8 +828,8 @@ class MissionController:
         fixed_detection = None
         fixed_error = None
         for candidate in detections:
-            candidate_x, candidate_y = self._laser_point_to_odom(
-                pose, candidate.center_x, candidate.center_y
+            candidate_x, candidate_y = laser_point_to_odom(
+                pose, candidate.center_x, candidate.center_y, self.config["lidar"]
             )
             error = math.hypot(
                 candidate_x - float(fixed["x"]),
@@ -858,8 +849,8 @@ class MissionController:
             "pedestal": None,
         }
         if detection is not None:
-            odom_x, odom_y = self._laser_point_to_odom(
-                pose, detection.center_x, detection.center_y
+            odom_x, odom_y = laser_point_to_odom(
+                pose, detection.center_x, detection.center_y, self.config["lidar"]
             )
             result["pedestal"] = {
                 "odom_x": odom_x,

@@ -128,13 +128,3 @@ void servo_sweep_task(void)
       break;
   }
 }
-
-bool servo_sweep_done(void)
-{
-  return s_phase == SW_DONE;
-}
-
-uint8_t servo_sweep_step(void)
-{
-  return s_step;
-}
