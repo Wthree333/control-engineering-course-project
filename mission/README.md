@@ -14,8 +14,10 @@ A(0, 0, 0)
   -> 校验 PLACE 及抬升姿态，发送 PLACE
 ```
 
-底盘闭环和本任务节点都支持全向平移。`navigation.allow_lateral_motion=true`
-时，`/cmd_vel.linear.y` 会参与规划跟踪；把它设为 `false` 可禁用横移。
+当前默认采用**四轮差速驱动模式**（`navigation.allow_lateral_motion=false`，
+`/cmd_vel.linear.y` 恒为 `0`，通过左右轮转速差实现原地或行进间差速转向）；
+原麦轮全向平移代码已完整备份在 Git `backup/mecanum` 分支，将
+`navigation.allow_lateral_motion` 设为 `true` 即可重新启用横移。
 
 ## 安全边界
 
@@ -91,17 +93,17 @@ python3 mission_node.py --manual
 | 按键 | 动作 |
 |---|---|
 | `W` / `S` | 底盘前进 / 后退 |
-| `A` / `D` | 底盘水平左移 / 右移 |
+| `A` / `D` | 四轮差速左转 / 右转（`allow_lateral_motion=true` 时为水平左移 / 右移） |
 | `J` | 停止底盘并执行一次 `PICK` 抓取 |
 | `K` | 停止底盘并执行一次 `PLACE` 放置 |
 | `L` | 停止底盘并让机械臂回到复位姿态 |
 | 空格 | 立即停止底盘 |
 | `Q` 或 `Ctrl-C` | 停车并退出人工模式 |
 
-`W/A/S/D` 支持组合，例如同时按 `W+A` 会向左前方斜移。终端没有原生“松开
-按键”事件，所以按住时会依赖键盘连发持续运动，最后一次按键信号超过
-`manual.key_pulse_timeout_s` 后自动停车。速度、超时和控制频率都在
-`mission_config.json` 的 `manual` 段中调整。
+`W/A/S/D` 支持组合，例如在四轮差速模式下同时按 `W+A` 会边前进边左转（全向模式下
+为向左前方斜移）。终端没有原生“松开按键”事件，所以按住时会依赖键盘连发持续
+运动，最后一次按键信号超过 `manual.key_pulse_timeout_s` 后自动停车。速度、超时
+和控制频率都在 `mission_config.json` 的 `manual` 段中调整。
 
 `J/K/L` 执行期间底盘保持停止，机械臂动作完成后恢复键盘控制。夹爪正在
 搬运时不能复位；固件会拒绝 `L`，应先按 `K` 放下。机械臂命令运行期间

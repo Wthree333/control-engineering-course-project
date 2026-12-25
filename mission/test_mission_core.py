@@ -194,13 +194,30 @@ class ArmConfigurationTests(unittest.TestCase):
             cls.config = json.load(handle)
 
     def test_lateral_motion_and_fixed_pickup_are_configured(self):
-        self.assertTrue(self.config["navigation"]["allow_lateral_motion"])
+        self.assertFalse(self.config["navigation"]["allow_lateral_motion"])
         fixed = self.config["fixed_pickup"]
         self.assertAlmostEqual(fixed["x"], 0.250613, delta=1e-9)
         self.assertAlmostEqual(fixed["y"], -0.033327, delta=1e-9)
         self.assertAlmostEqual(fixed["length_m"], 0.155, delta=1e-9)
         self.assertAlmostEqual(fixed["width_m"], 0.060, delta=1e-9)
         self.assertAlmostEqual(fixed["height_m"], 0.300, delta=1e-9)
+
+    def test_differential_mode_steers_toward_lateral_target_without_strafing(self):
+        pose = Pose2D(0.0, 0.0, 0.0)
+        path = [(0.0, 0.0), (0.0, 0.12)]
+        goal = Pose2D(0.0, 0.12, 0.0)
+        vx, vy, wz, done = HolonomicFollower.command(
+            pose,
+            path,
+            goal,
+            0.12,
+            0.45,
+            allow_lateral=False,
+        )
+        self.assertFalse(done)
+        self.assertEqual(vy, 0.0)
+        self.assertAlmostEqual(vx, 0.0, delta=1e-9)
+        self.assertGreater(wz, 0.2)
 
     def test_new_arm_pick_and_place_survive_firmware_inverse_and_lift(self):
         arm = self.config["arm"]
@@ -303,6 +320,32 @@ class StreamlinedHelpersAndCliTests(unittest.TestCase):
             os.path.dirname(__file__), "..", "Test", "current_audit.json"
         )
         with tempfile.TemporaryDirectory() as tmpdir:
+            if not os.path.isfile(audit_json):
+                audit_json = os.path.join(tmpdir, "sample_audit.json")
+                with open(audit_json, "w", encoding="utf-8") as handle:
+                    json.dump(
+                        {
+                            "frame_count": 5,
+                            "pose": {"x": 0.0, "y": 0.0, "yaw": 0.0},
+                            "lidar": {"forward_offset": 0.04, "left_offset": 0.0},
+                            "pedestal": {"length_m": 0.155, "width_m": 0.06},
+                            "fixed_pickup": {"x": 0.25, "y": -0.03, "tolerance_m": 0.08},
+                            "target": {
+                                "body_x": 0.25,
+                                "body_y": -0.03,
+                                "odom_x": 0.25,
+                                "odom_y": -0.03,
+                                "odom_yaw": 1.57,
+                                "point_count": 10,
+                                "rmse": 0.001,
+                                "span_error": 0.002,
+                                "fixed_roi_error_m": 0.0,
+                                "range_from_lidar": 0.21,
+                            },
+                            "points_body": [[0.22, -0.03], [0.22, 0.0]],
+                        },
+                        handle,
+                    )
             prefix = os.path.join(tmpdir, "audit_preview")
             rc = diagnostics.main(
                 ["plot-audit", "--input", audit_json, "--output-prefix", prefix]

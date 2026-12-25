@@ -87,9 +87,11 @@ class MecanumClosedLoop:
 
         # 目标 / 状态
         self.state = "IDLE"          # IDLE / RUNNING / DONE / BLOCKED
-        self.goal_x = 0.0            # odom 系目标位置
+        self.goal_x = 0.0            # odom 系目标位置（麦轮模式）
         self.goal_y = 0.0
         self.goal_yaw = 0.0
+        self.target_dist = 0.0       # 四轮差速模式：期望前向弧长位移（前正后负）
+        self.traveled_dist = 0.0     # 四轮差速模式：/odom 沿实时航向积分的弧长
         self.last_time = rospy.Time.now()
         self.last_odom_mono = 0.0
 
@@ -97,7 +99,7 @@ class MecanumClosedLoop:
         self.pos_tol = rospy.get_param("~position_tolerance", 0.02)      # m
         self.yaw_tol = rospy.get_param("~yaw_tolerance", math.radians(2))
         self.use_lidar = rospy.get_param("~use_lidar_safety", True)
-        self.enable_lateral = rospy.get_param("~enable_lateral", True)
+        self.enable_lateral = rospy.get_param("~enable_lateral", False)
         self.enable_rotation = rospy.get_param("~enable_rotation", True)
         self.safe_dist = rospy.get_param("~safe_distance", 0.25)         # m
         self.control_rate = rospy.get_param("~control_rate", 25.0)
@@ -111,6 +113,8 @@ class MecanumClosedLoop:
 
         max_v = rospy.get_param("~max_linear_vel", 0.35)
         max_w = rospy.get_param("~max_angular_vel", 0.9)
+        self.max_v = max_v
+        self.max_w = max_w
 
         # 三个独立通道 PID（车体系）
         self.pid_x = PID(rospy.get_param("~kp_x", 1.6),
@@ -125,7 +129,7 @@ class MecanumClosedLoop:
                            rospy.get_param("~ki_yaw", 0.02),
                            rospy.get_param("~kd_yaw", 0.08),
                            out_limit=max_w,
-                           deadband=rospy.get_param("~yaw_deadband", 0.06))
+                           deadband=rospy.get_param("~yaw_deadband", 0.03))
 
         # ROS 接口
         self.cmd_pub = rospy.Publisher("/cmd_vel", Twist, queue_size=1)
@@ -135,10 +139,21 @@ class MecanumClosedLoop:
         rospy.Subscriber("/scan", LaserScan, self.scan_cb)
 
     def odom_cb(self, msg):
-        self.cur_x = msg.pose.pose.position.x
-        self.cur_y = msg.pose.pose.position.y
+        new_x = msg.pose.pose.position.x
+        new_y = msg.pose.pose.position.y
         q = msg.pose.pose.orientation
-        _, _, self.cur_yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])
+        _, _, new_yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])
+        if self.got_odom and self.state == "RUNNING":
+            mid_yaw = wrap_angle(
+                self.cur_yaw + 0.5 * wrap_angle(new_yaw - self.cur_yaw)
+            )
+            self.traveled_dist += (
+                math.cos(mid_yaw) * (new_x - self.cur_x)
+                + math.sin(mid_yaw) * (new_y - self.cur_y)
+            )
+        self.cur_x = new_x
+        self.cur_y = new_y
+        self.cur_yaw = new_yaw
         self.got_odom = True
         self.last_odom_mono = time.monotonic()
 
@@ -158,6 +173,8 @@ class MecanumClosedLoop:
             dy = 0.0
         if not self.enable_rotation:
             dyaw = 0.0
+        self.target_dist = dx
+        self.traveled_dist = 0.0
         # 目标位置（按起始航向旋转到 odom 系）
         c = math.cos(self.cur_yaw)
         s = math.sin(self.cur_yaw)
@@ -171,10 +188,16 @@ class MecanumClosedLoop:
         self.last_time = rospy.Time.now()
         self.target_started_mono = time.monotonic()
         self.last_progress_mono = self.target_started_mono
-        self.best_progress_error = math.hypot(dx, dy) + 0.20 * abs(dyaw)
+        self.best_progress_error = (
+            abs(dx) + 0.20 * abs(dyaw)
+            if not self.enable_lateral
+            else math.hypot(dx, dy) + 0.20 * abs(dyaw)
+        )
         self.state = "RUNNING"
-        rospy.loginfo("新目标: dx=%.3f dy=%.3f dyaw=%.2f deg" %
-                      (dx, dy, math.degrees(dyaw)))
+        rospy.loginfo(
+            "新目标: dx=%.3f dy=%.3f dyaw=%.2f deg (%s)"
+            % (dx, dy, math.degrees(dyaw), "四轮差速" if not self.enable_lateral else "麦轮全向")
+        )
 
     def lidar_blocked(self, vx, vy):
         """检查运动方向扇区是否有障碍"""
@@ -208,17 +231,20 @@ class MecanumClosedLoop:
                 self.last_time = now
 
                 if self.state == "RUNNING":
-                # odom 系位置误差
-                    ex_odom = self.goal_x - self.cur_x
-                    ey_odom = self.goal_y - self.cur_y
-                # 转到当前车体坐标系
-                    c = math.cos(-self.cur_yaw)
-                    s = math.sin(-self.cur_yaw)
-                    e_x = c * ex_odom - s * ey_odom
-                    e_y = s * ex_odom + c * ey_odom
                     e_yaw = wrap_angle(self.goal_yaw - self.cur_yaw)
+                    if self.enable_lateral:
+                        ex_odom = self.goal_x - self.cur_x
+                        ey_odom = self.goal_y - self.cur_y
+                        c = math.cos(-self.cur_yaw)
+                        s = math.sin(-self.cur_yaw)
+                        e_x = c * ex_odom - s * ey_odom
+                        e_y = s * ex_odom + c * ey_odom
+                        progress_error = math.hypot(ex_odom, ey_odom) + 0.20 * abs(e_yaw)
+                    else:
+                        e_x = self.target_dist - self.traveled_dist
+                        e_y = 0.0
+                        progress_error = abs(e_x) + 0.20 * abs(e_yaw)
                     mono_now = time.monotonic()
-                    progress_error = math.hypot(ex_odom, ey_odom) + 0.20 * abs(e_yaw)
                     if progress_error < self.best_progress_error - self.min_progress:
                         self.best_progress_error = progress_error
                         self.last_progress_mono = mono_now
@@ -254,6 +280,25 @@ class MecanumClosedLoop:
                         wz = 0.0
                     else:
                         wz = self.pid_yaw.compute(e_yaw, dt)
+
+                    # 四轮差速模式：同步弧长前进与差速转向，同时完成线位移与偏航角
+                    if (
+                        not self.enable_lateral
+                        and self.enable_rotation
+                        and abs(e_x) >= self.pos_tol
+                        and abs(e_yaw) >= self.yaw_tol
+                    ):
+                        t_sync = max(
+                            abs(e_x) / max(self.max_v, 1e-3),
+                            abs(e_yaw) / max(self.max_w, 1e-3),
+                            1e-3,
+                        )
+                        vx_cap = abs(e_x) / t_sync
+                        wz_cap = abs(e_yaw) / t_sync
+                        if abs(vx) > vx_cap:
+                            vx = math.copysign(vx_cap, vx)
+                        if abs(wz) > wz_cap:
+                            wz = math.copysign(wz_cap, wz)
 
                 # 雷达安全
                     if self.lidar_blocked(vx, vy):

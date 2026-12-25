@@ -18,7 +18,7 @@
     "robot_radius": 0.20,
     "safety_margin": 0.08,
     "start_clearance_m": 0.12,
-    "allow_lateral_motion": true,
+    "allow_lateral_motion": false,
     "max_linear": 0.12,
     "max_linear_return": 0.08,
     "max_angular": 0.45,
@@ -34,6 +34,7 @@
   "manual": {
     "forward_speed_mps": 0.10,
     "lateral_speed_mps": 0.08,
+    "angular_speed_rps": 0.45,
     "key_pulse_timeout_s": 0.60,
     "control_rate_hz": 20.0
   },

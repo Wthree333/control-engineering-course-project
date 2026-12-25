@@ -462,7 +462,7 @@ def main():
         max_linear=min(0.05, float(nav["max_linear"])),
         max_angular=min(0.20, float(nav["max_angular"])),
         goal_tolerance=float(fixed["fine_goal_tolerance_m"]),
-        yaw_tolerance=0.035,
+        yaw_tolerance=0.015,
         safety_distance=float(fixed["approach_safety_distance_m"]),
         metrics=phase_metrics,
     )

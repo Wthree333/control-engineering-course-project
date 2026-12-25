@@ -10,7 +10,7 @@
 |---|---|
 | `run.py` | 统一项目入口（`test` / `sim` / `mission` / `diag` / `arm` / `lidar` / `chassis`） |
 | `mission/` | 全流程任务节点（含人工遥控与 `--arm` 单步串口控制）、A* 导航、目标识别、诊断绘图、离线仿真与单测 |
-| `chassis_fix/` | 麦轮底盘闭环控制程序 |
+| `chassis_fix/` | 底盘闭环控制程序（默认四轮差速驱动，原麦轮代码见 `backup/mecanum` 分支） |
 | `radar_node_fix/` | 激光雷达 ROS 节点修正代码 |
 | `radar_raw_publisher.py` | 雷达原始数据发布工具 |
 | `dolphin_arm/` | STM32H723 机械臂固件、运动学、舵机驱动、串口调试工具（`tools/arm_serial_test.py`）与调试文档 |

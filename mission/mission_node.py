@@ -651,30 +651,45 @@ class MissionController:
             raise MissionAbort("manual mode requires arm control")
 
         manual = self.config.get("manual", {})
+        allow_lateral = bool(self.config["navigation"].get("allow_lateral_motion", True))
         forward_speed = float(
             manual.get("forward_speed_mps", self.config["navigation"]["max_linear"])
         )
         lateral_speed = float(
             manual.get("lateral_speed_mps", self.config["navigation"]["max_linear"])
         )
+        angular_speed = float(
+            manual.get("angular_speed_rps", self.config["navigation"]["max_angular"])
+        )
         control_rate = float(manual.get("control_rate_hz", 20.0))
         pulse_timeout = float(manual.get("key_pulse_timeout_s", 0.60))
-        if forward_speed < 0.0 or lateral_speed < 0.0:
+        if forward_speed < 0.0 or lateral_speed < 0.0 or angular_speed < 0.0:
             raise MissionAbort("manual speeds must not be negative")
         if control_rate <= 0.0:
             raise MissionAbort("manual control rate must be positive")
 
         motion = ManualMotionState(pulse_timeout)
         period = 1.0 / control_rate
-        self._rospy.loginfo(
-            "MANUAL mode: W/S forward-back, A/D left-right, "
-            "J PICK, K PLACE, L RESET, Space stop, Q quit"
-        )
-        self._rospy.loginfo(
-            "manual chassis speeds: forward %.3f m/s, lateral %.3f m/s",
-            forward_speed,
-            lateral_speed,
-        )
+        if allow_lateral:
+            self._rospy.loginfo(
+                "MANUAL mode (holonomic): W/S forward-back, A/D strafe left-right, "
+                "J PICK, K PLACE, L RESET, Space stop, Q quit"
+            )
+            self._rospy.loginfo(
+                "manual chassis speeds: forward %.3f m/s, lateral %.3f m/s",
+                forward_speed,
+                lateral_speed,
+            )
+        else:
+            self._rospy.loginfo(
+                "MANUAL mode (4WD differential): W/S forward-back, A/D turn left-right, "
+                "J PICK, K PLACE, L RESET, Space stop, Q quit"
+            )
+            self._rospy.loginfo(
+                "manual chassis speeds: forward %.3f m/s, angular %.3f rad/s",
+                forward_speed,
+                angular_speed,
+            )
 
         self.arm.open()
         try:
@@ -708,8 +723,13 @@ class MissionController:
                             self.publish_velocity()
                             continue
 
-                        vx, vy = motion.velocity(now, forward_speed, lateral_speed)
-                        self.publish_velocity(vx, vy)
+                        if allow_lateral:
+                            vx, vy = motion.velocity(now, forward_speed, lateral_speed)
+                            wz = 0.0
+                        else:
+                            vx, wz = motion.velocity(now, forward_speed, angular_speed)
+                            vy = 0.0
+                        self.publish_velocity(vx, vy, wz)
                         remaining = period - (time.monotonic() - loop_started)
                         if remaining > 0.0:
                             time.sleep(remaining)
@@ -783,7 +803,7 @@ class MissionController:
                 min(0.05, float(nav["max_linear"])),
                 min(0.20, float(nav["max_angular"])),
                 goal_tolerance=fine_goal_tolerance,
-                yaw_tolerance=0.035,
+                yaw_tolerance=0.015,
                 goal_clearance=approach_clearance,
                 safety_distance=approach_safety,
             )

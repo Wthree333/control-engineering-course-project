@@ -561,23 +561,36 @@ class HolonomicFollower:
             dx = target_x - pose.x
             dy = target_y - pose.y
             distance = math.hypot(dx, dy)
-            if distance < 1e-6:
-                world_vx = world_vy = 0.0
-            else:
-                speed = clamp(linear_gain * distance, 0.0, max_linear)
-                world_vx = speed * dx / distance
-                world_vy = speed * dy / distance
-            c = math.cos(pose.yaw)
-            s = math.sin(pose.yaw)
-            vx = c * world_vx + s * world_vy
-            vy = -s * world_vx + c * world_vy
+            speed = 0.0 if distance < 1e-6 else clamp(linear_gain * distance, 0.0, max_linear)
             if not allow_lateral:
                 vy = 0.0
-            desired_yaw = (
-                goal.yaw
-                if not face_motion or goal_distance < 0.20
-                else math.atan2(dy, dx)
-            )
+                if face_motion:
+                    desired_yaw = goal.yaw if distance < 1e-6 else math.atan2(dy, dx)
+                    heading_error = wrap_angle(desired_yaw - pose.yaw)
+                    vx = (
+                        0.0
+                        if abs(heading_error) >= math.radians(65.0)
+                        else speed * max(0.0, math.cos(heading_error))
+                    )
+                else:
+                    body_dx, _ = world_to_body(pose, target_x, target_y)
+                    vx = clamp(linear_gain * body_dx, -max_linear, max_linear)
+                    desired_yaw = goal.yaw
+            else:
+                if distance < 1e-6:
+                    world_vx = world_vy = 0.0
+                else:
+                    world_vx = speed * dx / distance
+                    world_vy = speed * dy / distance
+                c = math.cos(pose.yaw)
+                s = math.sin(pose.yaw)
+                vx = c * world_vx + s * world_vy
+                vy = -s * world_vx + c * world_vy
+                desired_yaw = (
+                    goal.yaw
+                    if not face_motion or goal_distance < 0.20
+                    else math.atan2(dy, dx)
+                )
 
         yaw_error = wrap_angle(desired_yaw - pose.yaw)
         wz = clamp(angular_gain * yaw_error, -max_angular, max_angular)
