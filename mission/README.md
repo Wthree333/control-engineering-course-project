@@ -20,8 +20,9 @@ A(0, 0, 0)
 ## 安全边界
 
 - 默认模式是 `--preview`，只读取话题并打印规划结果，不发布 `/cmd_vel`，不打开机械臂串口。
-- 只有明确加 `--execute` 或 `--manual` 才会控制底盘和机械臂。
+- 只有明确加 `--execute`、`--manual` 或 `--arm` 才会控制底盘或机械臂。
 - `--execute --stage a-to-b` 只控制底盘导航到 B；该模式不会创建或打开机械臂串口。
+- `--arm {pick,place,reset,clear}` 不初始化 ROS、不发布 `/cmd_vel`，仅经串口向机械臂发送单次动作并在发送 `PICK`/`PLACE` 前完成逆解与抬升预检。
 - 执行前必须关闭旧的 `mecanum_closed_loop.py`，否则两个程序会同时竞争 `/cmd_vel`。
 - 普通导航避障距离为 `250 mm`；抓取最终停靠使用单独的 `120 mm`
   阈值，因为抓取位雷达距高台前表面只有约 `145 mm`。
@@ -144,9 +145,34 @@ python3 mission_node.py --manual
 放置台面的位置仍需上电前尺测确认。离线模拟只验证命令可达，不验证 B 点
 是否真的存在一个与 `(-220, 106, 0)` 对应的承托面。
 
+## 单次机械臂串口控制（不依赖 ROS）
+
+使用 `mission_node.py --arm` 可直接通过 USB CDC 串口测试机械臂单次抓放、复位或状态清除（默认坐标来自 `mission_config.json`，也可用 `--x/--y/--z` 覆盖）：
+
+```bash
+cd /home/clbrobot/mecanum_mission
+python3 mission_node.py --arm pick
+python3 mission_node.py --arm place --x -220 --y 106 --z 0
+python3 mission_node.py --arm reset
+python3 mission_node.py --arm clear
+```
+
+## 扫描诊断与离线可视化
+
+`diagnostics.py` 整合了多帧诊断、标定采集与离线绘图功能：
+
+```bash
+cd /home/clbrobot/mecanum_mission
+python3 diagnostics.py scan-diag --frames 15
+python3 diagnostics.py capture-audit --output current_audit.json
+python3 diagnostics.py capture-fixed-pose --output fixed_pose.json
+python3 diagnostics.py plot-scan --png current_scan.png --csv current_scan.csv
+python3 diagnostics.py plot-audit --input current_audit.json --output-prefix radar_pedestal_audit
+```
+
 ## 离线验证
 
-不需要 ROS、串口或任何硬件：
+不需要 ROS、串口或任何硬件（也可在仓库根目录运行 `python3 run.py test` 与 `python3 run.py sim`）：
 
 ```bash
 cd mission

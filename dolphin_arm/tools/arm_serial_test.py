@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone MC02 arm test over its USB CDC serial port.
+"""Standalone MC02 arm test and mode-10 axis tool over its USB CDC serial port.
 
 This tool does not use ROS. It never retries a motion command automatically.
 """
@@ -8,16 +8,23 @@ import argparse
 import sys
 import time
 
-import serial
-from serial.tools import list_ports
-
 
 STM32_VID = 0x0483
 STM32_PID = 0x5740
 BAUDRATE = 115200
 
 
+def _require_serial():
+    try:
+        import serial
+        from serial.tools import list_ports
+    except ImportError as exc:
+        raise RuntimeError("pyserial is not installed") from exc
+    return serial, list_ports
+
+
 def find_port(explicit_port):
+    _, list_ports = _require_serial()
     matches = [
         port.device
         for port in list_ports.comports()
@@ -40,6 +47,7 @@ def find_port(explicit_port):
 
 class ArmLink:
     def __init__(self, port_name, timeout=90.0):
+        serial, _ = _require_serial()
         self.port_name = port_name
         self.timeout = timeout
         self.rx = bytearray()
@@ -65,19 +73,20 @@ class ArmLink:
                 return line
         return None
 
-    def wait_ready(self, timeout=5.0):
+    def wait_ready(self, timeout=5.0, prefix=False):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            line = self.read_line(min(0.25, deadline - time.monotonic()))
-            if line:
-                print("arm:", line)
-            if line == "READY":
+            line = self.read_line(min(0.25, max(0.0, deadline - time.monotonic())))
+            if not line:
+                continue
+            print("arm:", line)
+            if (line.startswith("READY") if prefix else line == "READY"):
                 # Consume a possible duplicate READY produced by line-state events.
                 time.sleep(0.15)
                 while self.read_line(0.03) is not None:
                     pass
-                return
-            if line and line.startswith("ERROR"):
+                return line
+            if line.startswith("ERROR"):
                 raise RuntimeError("arm returned %s before READY" % line)
         raise RuntimeError("timeout waiting for READY")
 
@@ -88,13 +97,14 @@ class ArmLink:
         deadline = time.monotonic() + timeout
         started = False
         while time.monotonic() < deadline:
-            line = self.read_line(min(0.25, deadline - time.monotonic()))
+            line = self.read_line(min(0.25, max(0.0, deadline - time.monotonic())))
             if not line:
                 continue
             print("arm:", line)
-            if line in ("READY", "START A", "START B", "START C", "START G"):
-                if line == "START":
-                    started = True
+            if line == "READY":
+                continue
+            if line == "START":
+                started = True
                 continue
             if line == "DONE":
                 if not started:
@@ -102,8 +112,6 @@ class ArmLink:
                 return
             if line == "ABORT" or line.startswith("ERROR"):
                 raise RuntimeError("command stopped: %s" % line)
-            if line == "START":
-                started = True
         raise RuntimeError("timeout waiting for command completion")
 
     def clear_state(self, timeout=3.0):
@@ -111,7 +119,7 @@ class ArmLink:
         self.port.write(b"CLEAR\r\n")
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            line = self.read_line(min(0.25, deadline - time.monotonic()))
+            line = self.read_line(min(0.25, max(0.0, deadline - time.monotonic())))
             if not line:
                 continue
             print("arm:", line)
@@ -122,11 +130,11 @@ class ArmLink:
         raise RuntimeError("timeout waiting for CLEARED")
 
 
-def open_and_ready(args):
+def open_and_ready(args, prefix=False):
     port_name = find_port(args.port)
     print("serial:", port_name)
     link = ArmLink(port_name, args.timeout)
-    link.wait_ready()
+    link.wait_ready(prefix=prefix)
     return link
 
 
@@ -177,6 +185,48 @@ def command_place(args):
         link.close()
 
 
+def command_reset(args):
+    if not args.confirm:
+        raise RuntimeError("Refusing to move: clear the arm area, then add --confirm.")
+    link = open_and_ready(args)
+    try:
+        link.exchange("RESET")
+        print("RESET finished. The arm has returned to its home pose.")
+    finally:
+        link.close()
+
+
+def command_axis(args):
+    axis = args.axis.upper()
+    if not args.confirm:
+        raise RuntimeError(
+            "Refusing to move: clear the arm area, check servo power, then add --confirm."
+        )
+    link = open_and_ready(args, prefix=True)
+    try:
+        print("host: %s (single byte)" % axis)
+        link.port.write(axis.encode("ascii"))
+        deadline = time.monotonic() + args.timeout
+        started = False
+        while time.monotonic() < deadline:
+            line = link.read_line(min(0.25, max(0.0, deadline - time.monotonic())))
+            if not line:
+                continue
+            print("arm:", line)
+            if line == "START %s" % axis:
+                started = True
+            elif line == "DONE":
+                if not started:
+                    raise RuntimeError("DONE arrived without START %s" % axis)
+                print("Axis %s test finished. Inspect physical motion visually." % axis)
+                return
+            elif line.startswith("ERROR"):
+                raise RuntimeError("firmware reported %s" % line)
+        raise RuntimeError("timeout waiting for axis %s test completion" % axis)
+    finally:
+        link.close()
+
+
 def add_coordinates(parser):
     parser.add_argument("--x", type=float, default=-230.0, help="arm X in mm")
     parser.add_argument("--y", type=float, default=72.5, help="arm Y in mm")
@@ -184,7 +234,7 @@ def add_coordinates(parser):
     parser.add_argument("--confirm", action="store_true")
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", help="COM port or /dev/ttyACM0; auto-detects USB CDC")
     parser.add_argument("--timeout", type=float, default=90.0)
@@ -206,7 +256,23 @@ def main():
     add_coordinates(place)
     place.set_defaults(func=command_place)
 
-    args = parser.parse_args()
+    reset = subparsers.add_parser("reset", help="execute RESET to return arm to home pose")
+    reset.add_argument("--confirm", action="store_true")
+    reset.set_defaults(func=command_reset)
+
+    axis = subparsers.add_parser(
+        "axis", help="run firmware mode-10 single-axis test (A, B, C, or G)"
+    )
+    axis.add_argument("axis", choices=("A", "B", "C", "G", "a", "b", "c", "g"))
+    axis.add_argument("--confirm", action="store_true")
+    axis.set_defaults(func=command_axis)
+
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
     try:
         args.func(args)
     except Exception as exc:

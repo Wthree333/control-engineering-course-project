@@ -4,15 +4,33 @@
 from __future__ import annotations
 
 import heapq
+import json
 import math
+import os
 import statistics
 from collections import deque
 from dataclasses import dataclass
-from typing import Deque, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Deque, List, Optional, Sequence, Set, Tuple
 
 
 Point = Tuple[float, float]
 Cell = Tuple[int, int]
+DEFAULT_CONFIG_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "mission_config.json"
+)
+
+
+def load_mission_config(config_path: Optional[str] = None) -> dict:
+    path = DEFAULT_CONFIG_PATH if config_path is None else config_path
+    with open(path, "r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def quat_to_yaw(x: float, y: float, z: float, w: float) -> float:
+    return math.atan2(
+        2.0 * (w * z + x * y),
+        1.0 - 2.0 * (y * y + z * z),
+    )
 
 
 def wrap_angle(angle: float) -> float:
@@ -113,7 +131,6 @@ def calibrated_arm_inverse(
     base_y = 65.5
     ang_b0 = 69.0
     ang_c0 = 96.5
-    ang_e0 = 111.0
     reduce_a = 72.0 / 28.0
     nominal_us_per_deg = 2000.0 / 180.0
 
@@ -178,6 +195,53 @@ def calibrated_arm_inverse(
     ):
         return None
     return a_servo, b_deg, c_servo
+
+
+def validate_arm_command(
+    x_mm: float,
+    y_mm: float,
+    z_mm: float,
+    arm_config: dict,
+) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
+    """Validate workspace bounds and calibrated inverse kinematics at target and lift."""
+    for axis, value, limits in (
+        ("X", x_mm, arm_config["workspace_x_mm"]),
+        ("Y", y_mm, arm_config["workspace_y_mm"]),
+        ("Z", z_mm, arm_config["workspace_z_mm"]),
+    ):
+        if not float(limits[0]) <= value <= float(limits[1]):
+            raise ValueError("arm %s=%.1f mm is outside %s" % (axis, value, limits))
+
+    lift = float(arm_config["calibration"]["pick_lift_mm"])
+    results = []
+    for label, coordinates in (
+        ("target", (x_mm, y_mm, z_mm)),
+        ("above", (x_mm, y_mm + lift, z_mm)),
+    ):
+        angles = calibrated_arm_inverse(*coordinates, arm_config)
+        if angles is None:
+            raise ValueError(
+                "arm command rejected by calibrated firmware at %s=%s"
+                % (label, tuple(round(value, 2) for value in coordinates))
+            )
+        results.append(angles)
+    return results[0], results[1]
+
+
+def laser_point_to_odom(
+    pose: Pose2D,
+    x: float,
+    y: float,
+    lidar_config: dict,
+) -> Point:
+    sensor_x, sensor_y = body_to_world(
+        pose,
+        float(lidar_config["forward_offset"]),
+        float(lidar_config["left_offset"]),
+    )
+    c = math.cos(pose.yaw)
+    s = math.sin(pose.yaw)
+    return sensor_x + c * x - s * y, sensor_y + s * x + c * y
 
 
 def scan_points_in_laser(
@@ -291,6 +355,27 @@ class OccupancyGrid:
         return blocked
 
 
+def filter_blocked_cells(
+    grid: OccupancyGrid,
+    blocked: Set[Cell],
+    pose: Pose2D,
+    start_clearance: float,
+    goal: Optional[Pose2D] = None,
+    goal_clearance: float = 0.0,
+) -> Set[Cell]:
+    """Keep inflated obstacles outside the robot start/goal clearance circles."""
+    filtered: Set[Cell] = set()
+    for cell in blocked:
+        wx, wy = grid.cell_to_world(cell)
+        if math.hypot(wx - pose.x, wy - pose.y) <= start_clearance:
+            continue
+        if goal is not None and goal_clearance > 0.0:
+            if math.hypot(wx - goal.x, wy - goal.y) <= goal_clearance:
+                continue
+        filtered.add(cell)
+    return filtered
+
+
 class AStarPlanner:
     def __init__(self, grid: OccupancyGrid) -> None:
         self.grid = grid
@@ -348,33 +433,6 @@ class AStarPlanner:
                 serial += 1
                 heapq.heappush(open_heap, (new_cost + heuristic, serial, nxt))
         return None
-
-    def path_is_free(self, path: Optional[Sequence[Point]], blocked: Set[Cell]) -> bool:
-        if path is None or len(path) < 2:
-            return False
-        start_x, start_y = path[0]
-        for index in range(len(path) - 1):
-            start = self.grid.world_to_cell(*path[index])
-            end = self.grid.world_to_cell(*path[index + 1])
-            samples = max(abs(end[0] - start[0]), abs(end[1] - start[1]))
-            if samples == 0:
-                continue
-            for sample in range(samples + 1):
-                t = sample / samples
-                cell = (
-                    int(round(start[0] + (end[0] - start[0]) * t)),
-                    int(round(start[1] + (end[1] - start[1]) * t)),
-                )
-                if cell not in blocked:
-                    continue
-                world = self.grid.cell_to_world(cell)
-                if (
-                    math.hypot(world[0] - start_x, world[1] - start_y)
-                    <= self.grid.footprint_radius + 0.03
-                ):
-                    continue
-                return False
-        return True
 
     @staticmethod
     def _heuristic(a: Cell, b: Cell) -> float:

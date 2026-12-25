@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 
+import io
 import json
 import math
 import os
+import tempfile
 import unittest
+from contextlib import redirect_stderr
 
+import diagnostics
+import mission_node
 from keyboard_control import ManualMotionState
 from mecanum_mission_core import (
     AStarPlanner,
@@ -16,8 +21,13 @@ from mecanum_mission_core import (
     approach_pose_for_pick,
     arm_pick_coordinates,
     calibrated_arm_inverse,
+    filter_blocked_cells,
+    laser_point_to_odom,
+    load_mission_config,
+    quat_to_yaw,
     ray_rectangle_distance,
     translation_blocked,
+    validate_arm_command,
     wrap_angle,
 )
 
@@ -239,6 +249,80 @@ class RectangleDetectorTests(unittest.TestCase):
         result = tracker.add(detection)
         self.assertIsNotNone(result)
         self.assertAlmostEqual(result[0], 1.0, delta=0.02)
+
+
+class StreamlinedHelpersAndCliTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.config = load_mission_config()
+
+    def test_quat_to_yaw_and_laser_point_to_odom(self):
+        yaw = quat_to_yaw(0.0, 0.0, math.sin(math.pi / 4.0), math.cos(math.pi / 4.0))
+        self.assertAlmostEqual(yaw, math.pi / 2.0, delta=1e-9)
+        ox, oy = laser_point_to_odom(
+            Pose2D(1.0, 2.0, math.pi / 2.0),
+            0.20,
+            0.10,
+            {"forward_offset": 0.04, "left_offset": 0.0},
+        )
+        self.assertAlmostEqual(ox, 0.90, delta=1e-9)
+        self.assertAlmostEqual(oy, 2.24, delta=1e-9)
+
+    def test_filter_blocked_cells_respects_start_and_goal_clearances(self):
+        grid = OccupancyGrid(-1.0, 2.0, -1.0, 2.0, 0.05, 0.20)
+        pose = Pose2D(0.0, 0.0, 0.0)
+        goal = Pose2D(1.0, 0.0, 0.0)
+        near_start = grid.world_to_cell(0.05, 0.0)
+        near_goal = grid.world_to_cell(1.02, 0.0)
+        far_cell = grid.world_to_cell(0.50, 0.50)
+        kept = filter_blocked_cells(
+            grid,
+            {near_start, near_goal, far_cell},
+            pose,
+            start_clearance=0.12,
+            goal=goal,
+            goal_clearance=0.10,
+        )
+        self.assertEqual(kept, {far_cell})
+
+    def test_validate_arm_command_checks_bounds_and_lift(self):
+        arm = self.config["arm"]
+        target_angles, above_angles = validate_arm_command(
+            arm["pick_x_mm"], arm["pick_y_mm"], arm["pick_z_mm"], arm
+        )
+        self.assertEqual(len(target_angles), 3)
+        self.assertEqual(len(above_angles), 3)
+
+        with self.assertRaises(ValueError):
+            validate_arm_command(-400.0, 96.0, 0.0, arm)
+        with self.assertRaises(ValueError):
+            validate_arm_command(-230.0, 200.0, 0.0, arm)
+
+    def test_diagnostics_plot_audit_smoke(self):
+        audit_json = os.path.join(
+            os.path.dirname(__file__), "..", "Test", "current_audit.json"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            prefix = os.path.join(tmpdir, "audit_preview")
+            rc = diagnostics.main(
+                ["plot-audit", "--input", audit_json, "--output-prefix", prefix]
+            )
+            self.assertEqual(rc, 0)
+            png_path = prefix + ".png"
+            self.assertTrue(os.path.isfile(png_path))
+            self.assertGreater(os.path.getsize(png_path), 1024)
+
+    def test_mission_node_cli_validation_without_ros(self):
+        parser = mission_node.build_parser()
+        args = parser.parse_args(["--arm", "pick", "--x", "-220", "--y", "96", "--z", "0"])
+        self.assertEqual(args.arm, "pick")
+        self.assertEqual((args.x, args.y, args.z), (-220.0, 96.0, 0.0))
+
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                mission_node.main(["--stage", "a-to-b"])
+            with self.assertRaises(SystemExit):
+                mission_node.main(["--preview", "--x", "-220"])
 
 
 if __name__ == "__main__":

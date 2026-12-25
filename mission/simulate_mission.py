@@ -6,9 +6,7 @@ No ROS, serial port, motor, or servo hardware is accessed.
 
 from __future__ import annotations
 
-import json
 import math
-import os
 
 from mecanum_mission_core import (
     AStarPlanner,
@@ -20,17 +18,14 @@ from mecanum_mission_core import (
     approach_pose_for_pick,
     arm_pick_coordinates,
     body_to_world,
-    calibrated_arm_inverse,
+    filter_blocked_cells,
+    laser_point_to_odom,
+    load_mission_config,
     ray_rectangle_distance,
     translation_blocked,
+    validate_arm_command,
     wrap_angle,
 )
-
-
-def load_config():
-    path = os.path.join(os.path.dirname(__file__), "mission_config.json")
-    with open(path, "r", encoding="utf-8") as handle:
-        return json.load(handle)
 
 
 def load_simulation_obstacles(config):
@@ -46,33 +41,19 @@ def load_simulation_obstacles(config):
     )
 
 
-def validate_arm_workspace(x_mm, y_mm, z_mm, arm_config):
-    for axis, value, limits in (
-        ("X", x_mm, arm_config["workspace_x_mm"]),
-        ("Y", y_mm, arm_config["workspace_y_mm"]),
-        ("Z", z_mm, arm_config["workspace_z_mm"]),
-    ):
-        if not float(limits[0]) <= value <= float(limits[1]):
-            raise RuntimeError(
-                "simulation: arm %s=%.1f mm is outside %s"
-                % (axis, value, limits)
-            )
-
-
-def validate_arm_command(x_mm, y_mm, z_mm, arm_config):
+def validate_and_log_arm_command(x_mm, y_mm, z_mm, arm_config):
     """Validate the command exactly as PICK/PLACE do, including the lift pose."""
-    validate_arm_workspace(x_mm, y_mm, z_mm, arm_config)
+    try:
+        target_angles, above_angles = validate_arm_command(
+            x_mm, y_mm, z_mm, arm_config
+        )
+    except ValueError as exc:
+        raise RuntimeError("simulation: %s" % exc) from exc
     lift = float(arm_config["calibration"]["pick_lift_mm"])
-    for label, coords in (
-        ("target", (x_mm, y_mm, z_mm)),
-        ("above", (x_mm, y_mm + lift, z_mm)),
+    for label, coords, angles in (
+        ("target", (x_mm, y_mm, z_mm), target_angles),
+        ("above", (x_mm, y_mm + lift, z_mm), above_angles),
     ):
-        angles = calibrated_arm_inverse(*coords, arm_config)
-        if angles is None:
-            raise RuntimeError(
-                "simulation: calibrated firmware rejects %s=%s"
-                % (label, tuple(round(value, 2) for value in coords))
-            )
         print(
             "ARM %-6s valid at %s -> A=%.1f B=%.1f C=%.1f deg"
             % (
@@ -203,24 +184,14 @@ def navigate(
             float(lidar["scan_range_min"]),
             float(lidar["scan_range_max"]),
         )
-        start_clearance = float(nav.get("start_clearance_m", 0.0))
-        blocked = {
-            cell
-            for cell in blocked
-            if math.hypot(
-                grid.cell_to_world(cell)[0] - pose.x,
-                grid.cell_to_world(cell)[1] - pose.y,
-            )
-            > start_clearance
-            and (
-                allow_goal_clearance <= 0.0
-                or math.hypot(
-                    grid.cell_to_world(cell)[0] - goal.x,
-                    grid.cell_to_world(cell)[1] - goal.y,
-                )
-                > allow_goal_clearance
-            )
-        }
+        blocked = filter_blocked_cells(
+            grid,
+            blocked,
+            pose,
+            float(nav.get("start_clearance_m", 0.0)),
+            goal=goal,
+            goal_clearance=allow_goal_clearance,
+        )
         if path is None:
             path = planner.plan((pose.x, pose.y), (goal.x, goal.y), blocked)
             if path is None:
@@ -342,18 +313,6 @@ def move_direct_without_turning(
     raise RuntimeError("simulation: direct retreat timeout")
 
 
-def laser_point_to_odom(pose, x, y, config):
-    lidar = config["lidar"]
-    sensor_x, sensor_y = body_to_world(
-        pose,
-        float(lidar["forward_offset"]),
-        float(lidar["left_offset"]),
-    )
-    c = math.cos(pose.yaw)
-    s = math.sin(pose.yaw)
-    return sensor_x + c * x - s * y, sensor_y + s * x + c * y
-
-
 def scan_for_fixed_pedestal(pose, rectangles, config, label):
     pedestal = config["pedestal"]
     fixed = config["fixed_pickup"]
@@ -382,7 +341,7 @@ def scan_for_fixed_pedestal(pose, rectangles, config, label):
         detection = None
         for candidate in detector.detect_all(ranges, angle_min, increment):
             odom_x, odom_y = laser_point_to_odom(
-                pose, candidate.center_x, candidate.center_y, config
+                pose, candidate.center_x, candidate.center_y, config["lidar"]
             )
             error = math.hypot(
                 odom_x - float(fixed["x"]), odom_y - float(fixed["y"])
@@ -396,7 +355,9 @@ def scan_for_fixed_pedestal(pose, rectangles, config, label):
         accepted += 1
         stable = tracker.add(detection)
         if stable is not None:
-            stable_x, stable_y = laser_point_to_odom(pose, stable[0], stable[1], config)
+            stable_x, stable_y = laser_point_to_odom(
+                pose, stable[0], stable[1], config["lidar"]
+            )
             stable_error = math.hypot(
                 stable_x - float(fixed["x"]), stable_y - float(fixed["y"])
             )
@@ -426,7 +387,7 @@ def scan_for_fixed_pedestal(pose, rectangles, config, label):
 
 
 def main():
-    config = load_config()
+    config = load_mission_config()
     fixed = config["fixed_pickup"]
     arm = config["arm"]
     nav = config["navigation"]
@@ -577,7 +538,7 @@ def main():
 
     pick = arm_pick_coordinates(pose, refined_x, refined_y, arm)
     print("PHASE 4 PICK=(%.1f, %.1f, %.1f) mm" % pick)
-    validate_arm_command(*pick, arm)
+    validate_and_log_arm_command(*pick, arm)
     pick_tolerance = float(fixed["pick_position_tolerance_mm"])
     if math.hypot(
         pick[0] - float(arm["pick_x_mm"]),
@@ -646,7 +607,7 @@ def main():
         float(arm["place_z_mm"]),
     )
     print("PHASE 7 PLACE=(%.1f, %.1f, %.1f) mm" % place)
-    validate_arm_command(*place, arm)
+    validate_and_log_arm_command(*place, arm)
 
     print(
         "OFFLINE SIMULATION PASSED: A->B->scan/PICK->retreat->B->PLACE; "

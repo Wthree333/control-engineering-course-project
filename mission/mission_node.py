@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mecanum staged mission: A-to-B navigation, pedestal localization, PICK, return, and PLACE."""
+"""Mecanum mission node: A-to-B navigation, pedestal localization, PICK/PLACE, manual, and arm CLI."""
 
 from __future__ import annotations
 
@@ -11,24 +11,15 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-
-import rospy
-from geometry_msgs.msg import Twist
-from nav_msgs.msg import Odometry
-from sensor_msgs.msg import LaserScan
+from typing import Callable, Optional
 
 from keyboard_control import (
     KeyboardInput,
     KeyboardInputError,
     ManualMotionState,
 )
-
-try:
-    import serial
-except ImportError:
-    serial = None
-
 from mecanum_mission_core import (
+    DEFAULT_CONFIG_PATH,
     AStarPlanner,
     HolonomicFollower,
     OccupancyGrid,
@@ -37,17 +28,41 @@ from mecanum_mission_core import (
     StableRectangleTracker,
     approach_pose_for_pick,
     arm_pick_coordinates,
-    body_to_world,
-    calibrated_arm_inverse,
-    clamp,
+    filter_blocked_cells,
+    laser_point_to_odom,
+    load_mission_config,
+    quat_to_yaw,
     translation_blocked,
-    world_to_body,
+    validate_arm_command,
     wrap_angle,
 )
+
+try:
+    import serial
+except ImportError:
+    serial = None
 
 
 class MissionAbort(RuntimeError):
     pass
+
+
+def _require_ros():
+    import rospy
+    from geometry_msgs.msg import Twist
+    from nav_msgs.msg import Odometry
+    from sensor_msgs.msg import LaserScan
+
+    return rospy, Twist, Odometry, LaserScan
+
+
+def _default_log_info(message: str, *args) -> None:
+    print(message % args if args else message)
+
+
+def _default_log_warn(message: str, *args) -> None:
+    text = message % args if args else message
+    print("WARN: " + text, file=sys.stderr)
 
 
 @dataclass
@@ -65,11 +80,18 @@ class PoseSnapshot:
 
 
 class ArmClient:
-    def __init__(self, config: dict) -> None:
+    def __init__(
+        self,
+        config: dict,
+        log_info: Optional[Callable[..., None]] = None,
+        log_warn: Optional[Callable[..., None]] = None,
+    ) -> None:
         self.primary_port = config["port"]
         self.fallback_port = config.get("fallback_port", "/dev/ttyACM0")
         self.baudrate = int(config["baudrate"])
         self.command_timeout = float(config["command_timeout_s"])
+        self.log_info = log_info or _default_log_info
+        self.log_warn = log_warn or _default_log_warn
         self.port = None
         self.rx_buffer = bytearray()
 
@@ -125,10 +147,18 @@ class ArmClient:
                 raise MissionAbort("arm returned %s while waiting for %s" % (line, wanted))
         raise MissionAbort("timeout waiting for arm %s" % wanted)
 
-    def execute(self, command: str, timeout: float = None) -> None:
+    def clear_state(self, timeout: float = 3.0) -> None:
         if self.port is None:
             raise MissionAbort("arm serial port is not open")
-        rospy.loginfo("arm command: %s", command)
+        self.log_info("arm command: CLEAR")
+        self.rx_buffer.clear()
+        self.port.write(b"CLEAR\r\n")
+        self.wait_for("CLEARED", timeout)
+
+    def execute(self, command: str, timeout: Optional[float] = None) -> None:
+        if self.port is None:
+            raise MissionAbort("arm serial port is not open")
+        self.log_info("arm command: %s", command)
         self.rx_buffer.clear()
         self.port.write((command + "\r\n").encode("ascii"))
         deadline = time.monotonic() + (timeout or self.command_timeout)
@@ -146,7 +176,7 @@ class ArmClient:
                 return
             if line == "ABORT" or line.startswith("ERROR"):
                 raise MissionAbort("arm stopped: %s" % line)
-            rospy.logwarn("ignoring unknown arm response: %s", line)
+            self.log_warn("ignoring unknown arm response: %s", line)
         raise MissionAbort("arm command timeout: %s" % command)
 
 
@@ -157,6 +187,10 @@ class MissionController:
         execute: bool,
         enable_arm: bool = True,
     ) -> None:
+        rospy, Twist, Odometry, LaserScan = _require_ros()
+        self._rospy = rospy
+        self._Twist = Twist
+
         self.config = config
         self.execute = execute
         self.state_lock = threading.Lock()
@@ -186,26 +220,30 @@ class MissionController:
         )
         # A-to-B validation explicitly disables the arm: no ArmClient object is
         # created, so the MC02 serial port is never opened.
-        self.arm = ArmClient(config["arm"]) if execute and enable_arm else None
-
-    def _odom_callback(self, message: Odometry) -> None:
-        q = message.pose.pose.orientation
-        yaw = math.atan2(
-            2.0 * (q.w * q.z + q.x * q.y),
-            1.0 - 2.0 * (q.y * q.y + q.z * q.z),
+        self.arm = (
+            ArmClient(
+                config["arm"],
+                log_info=rospy.loginfo,
+                log_warn=rospy.logwarn,
+            )
+            if execute and enable_arm
+            else None
         )
+
+    def _odom_callback(self, message) -> None:
+        q = message.pose.pose.orientation
         snapshot = PoseSnapshot(
             stamp=time.monotonic(),
             pose=Pose2D(
                 message.pose.pose.position.x,
                 message.pose.pose.position.y,
-                yaw,
+                quat_to_yaw(q.x, q.y, q.z, q.w),
             ),
         )
         with self.state_lock:
             self.pose_snapshot = snapshot
 
-    def _scan_callback(self, message: LaserScan) -> None:
+    def _scan_callback(self, message) -> None:
         snapshot = ScanSnapshot(
             stamp=time.monotonic(),
             angle_min=message.angle_min,
@@ -232,7 +270,7 @@ class MissionController:
     def publish_velocity(self, vx: float = 0.0, vy: float = 0.0, wz: float = 0.0) -> None:
         if not self.execute:
             return
-        message = Twist()
+        message = self._Twist()
         message.linear.x = vx
         message.linear.y = vy
         message.angular.z = wz
@@ -258,65 +296,58 @@ class MissionController:
             range_max=float(lidar["scan_range_max"]),
         )
 
-    def navigate_to(
+    def _drive_to(
         self,
         goal: Pose2D,
         max_linear: float,
         max_angular: float,
-        goal_tolerance: float = None,
-        yaw_tolerance: float = None,
+        goal_tolerance: float,
+        yaw_tolerance: float,
         goal_clearance: float = 0.0,
-        safety_distance: float = None,
+        safety_distance: Optional[float] = None,
+        direct: bool = False,
     ) -> None:
         nav = self.config["navigation"]
-        lidar = self.config["lidar"]
         allow_lateral = bool(nav.get("allow_lateral_motion", True))
         safety_distance = (
             float(nav["safety_distance"])
             if safety_distance is None
             else float(safety_distance)
         )
-        goal_tolerance = (
-            float(nav["goal_tolerance"]) if goal_tolerance is None else goal_tolerance
+        stall_timeout = float(nav["stall_timeout"])
+        lookahead = (
+            min(0.10, float(nav["lookahead"])) if direct else float(nav["lookahead"])
         )
-        yaw_tolerance = (
-            float(nav["yaw_tolerance"]) if yaw_tolerance is None else yaw_tolerance
-        )
-        rate = rospy.Rate(float(nav["control_rate"]))
-        path = None
+        start = self._pose_snapshot(1.0).pose
+        path = [(start.x, start.y), (goal.x, goal.y)] if direct else None
+        rate = self._rospy.Rate(float(nav["control_rate"]))
         last_motion_check = time.monotonic()
-        motion_check_pose = self._pose_snapshot(1.0).pose
+        motion_check_pose = start
+        stall_label = "direct retreat stalled" if direct else "navigation stalled before reaching goal"
+        shutdown_label = (
+            "ROS shutdown during direct retreat"
+            if direct
+            else "ROS shutdown during navigation"
+        )
 
-        while not rospy.is_shutdown():
-            pose_snapshot = self._pose_snapshot(1.0)
+        while not self._rospy.is_shutdown():
+            pose = self._pose_snapshot(1.0).pose
             scan_snapshot = self._scan_snapshot(1.0)
-            pose = pose_snapshot.pose
             now = time.monotonic()
 
             if path is None:
-                blocked = self._blocked_cells(pose, scan_snapshot)
-                start_clearance = float(nav.get("start_clearance_m", 0.0))
-                blocked = {
-                    cell
-                    for cell in blocked
-                    if math.hypot(
-                        self.grid.cell_to_world(cell)[0] - pose.x,
-                        self.grid.cell_to_world(cell)[1] - pose.y,
-                    )
-                    > start_clearance
-                    and (
-                        goal_clearance <= 0.0
-                        or math.hypot(
-                            self.grid.cell_to_world(cell)[0] - goal.x,
-                            self.grid.cell_to_world(cell)[1] - goal.y,
-                        )
-                        > goal_clearance
-                    )
-                }
+                blocked = filter_blocked_cells(
+                    self.grid,
+                    self._blocked_cells(pose, scan_snapshot),
+                    pose,
+                    float(nav.get("start_clearance_m", 0.0)),
+                    goal=goal,
+                    goal_clearance=goal_clearance,
+                )
                 path = self.planner.plan((pose.x, pose.y), (goal.x, goal.y), blocked)
                 if path is None:
                     self.publish_velocity()
-                    if now - last_motion_check > float(nav["stall_timeout"]):
+                    if now - last_motion_check > stall_timeout:
                         raise MissionAbort("no collision-free A* path to goal")
                     rate.sleep()
                     continue
@@ -327,10 +358,11 @@ class MissionController:
                 goal,
                 max_linear=max_linear,
                 max_angular=max_angular,
-                lookahead=float(nav["lookahead"]),
+                lookahead=lookahead,
                 goal_tolerance=goal_tolerance,
                 yaw_tolerance=yaw_tolerance,
                 allow_lateral=allow_lateral,
+                face_motion=not direct,
             )
             if translation_blocked(
                 scan_snapshot.ranges,
@@ -342,6 +374,8 @@ class MissionController:
                 math.radians(float(nav["safety_half_angle_deg"])),
             ):
                 self.publish_velocity()
+                if direct:
+                    raise MissionAbort("direct retreat path is blocked")
                 path = None
                 rate.sleep()
                 continue
@@ -355,22 +389,49 @@ class MissionController:
                     < goal_tolerance * 1.8
                 ):
                     return
-                path = None
+                if not direct:
+                    path = None
                 continue
 
-            elapsed_without_motion = now - last_motion_check
             moved = math.hypot(
                 pose.x - motion_check_pose.x, pose.y - motion_check_pose.y
             ) + 0.15 * abs(wrap_angle(pose.yaw - motion_check_pose.yaw))
             if moved >= 0.01:
                 motion_check_pose = pose
                 last_motion_check = now
-            elif elapsed_without_motion > float(nav["stall_timeout"]):
+            elif now - last_motion_check > stall_timeout:
                 self.publish_velocity()
-                raise MissionAbort("navigation stalled before reaching goal")
+                raise MissionAbort(stall_label)
             rate.sleep()
+
         self.publish_velocity()
-        raise MissionAbort("ROS shutdown during navigation")
+        raise MissionAbort(shutdown_label)
+
+    def navigate_to(
+        self,
+        goal: Pose2D,
+        max_linear: float,
+        max_angular: float,
+        goal_tolerance: Optional[float] = None,
+        yaw_tolerance: Optional[float] = None,
+        goal_clearance: float = 0.0,
+        safety_distance: Optional[float] = None,
+    ) -> None:
+        nav = self.config["navigation"]
+        self._drive_to(
+            goal,
+            max_linear=max_linear,
+            max_angular=max_angular,
+            goal_tolerance=(
+                float(nav["goal_tolerance"]) if goal_tolerance is None else goal_tolerance
+            ),
+            yaw_tolerance=(
+                float(nav["yaw_tolerance"]) if yaw_tolerance is None else yaw_tolerance
+            ),
+            goal_clearance=goal_clearance,
+            safety_distance=safety_distance,
+            direct=False,
+        )
 
     def navigate_direct_to(
         self,
@@ -379,72 +440,18 @@ class MissionController:
         max_angular: float,
         goal_tolerance: float,
         yaw_tolerance: float = 0.035,
-        safety_distance: float = None,
+        safety_distance: Optional[float] = None,
     ) -> None:
         """Follow one known-clear segment while optionally retaining heading."""
-        nav = self.config["navigation"]
-        allow_lateral = bool(nav.get("allow_lateral_motion", True))
-        safety_distance = (
-            float(nav["safety_distance"])
-            if safety_distance is None
-            else float(safety_distance)
+        self._drive_to(
+            goal,
+            max_linear=max_linear,
+            max_angular=max_angular,
+            goal_tolerance=goal_tolerance,
+            yaw_tolerance=yaw_tolerance,
+            safety_distance=safety_distance,
+            direct=True,
         )
-        start = self._pose_snapshot(1.0).pose
-        path = [(start.x, start.y), (goal.x, goal.y)]
-        rate = rospy.Rate(float(nav["control_rate"]))
-        last_motion_check = time.monotonic()
-        motion_check_pose = start
-
-        while not rospy.is_shutdown():
-            pose_snapshot = self._pose_snapshot(1.0)
-            scan_snapshot = self._scan_snapshot(1.0)
-            pose = pose_snapshot.pose
-            now = time.monotonic()
-            vx, vy, wz, done = self.follower.command(
-                pose,
-                path,
-                goal,
-                max_linear=max_linear,
-                max_angular=max_angular,
-                lookahead=min(0.10, float(nav["lookahead"])),
-                goal_tolerance=goal_tolerance,
-                yaw_tolerance=yaw_tolerance,
-                allow_lateral=allow_lateral,
-                face_motion=False,
-            )
-            if translation_blocked(
-                scan_snapshot.ranges,
-                scan_snapshot.angle_min,
-                scan_snapshot.angle_increment,
-                vx,
-                vy,
-                safety_distance,
-                math.radians(float(nav["safety_half_angle_deg"])),
-            ):
-                self.publish_velocity()
-                raise MissionAbort("direct retreat path is blocked")
-
-            self.publish_velocity(vx, vy, wz)
-            if done:
-                self.stop_robot()
-                final_pose = self._pose_snapshot(1.0).pose
-                if math.hypot(final_pose.x - goal.x, final_pose.y - goal.y) < goal_tolerance * 1.8:
-                    return
-                continue
-
-            elapsed_without_motion = now - last_motion_check
-            moved = math.hypot(
-                pose.x - motion_check_pose.x, pose.y - motion_check_pose.y
-            ) + 0.15 * abs(wrap_angle(pose.yaw - motion_check_pose.yaw))
-            if moved >= 0.01:
-                motion_check_pose = pose
-                last_motion_check = now
-            elif elapsed_without_motion > float(nav["stall_timeout"]):
-                self.publish_velocity()
-                raise MissionAbort("direct retreat stalled")
-            rate.sleep()
-        self.publish_velocity()
-        raise MissionAbort("ROS shutdown during direct retreat")
 
     def retreat_from_pickup(self) -> None:
         fixed = self.config["fixed_pickup"]
@@ -456,7 +463,7 @@ class MissionController:
             pose.y - math.sin(pose.yaw) * distance,
             pose.yaw,
         )
-        rospy.loginfo(
+        self._rospy.loginfo(
             "retreating straight away from fixed pedestal to (%.3f, %.3f)",
             goal.x,
             goal.y,
@@ -469,15 +476,7 @@ class MissionController:
         )
 
     def _laser_point_to_odom(self, pose: Pose2D, x: float, y: float):
-        lidar = self.config["lidar"]
-        sensor_x, sensor_y = body_to_world(
-            pose,
-            float(lidar["forward_offset"]),
-            float(lidar["left_offset"]),
-        )
-        c = math.cos(pose.yaw)
-        s = math.sin(pose.yaw)
-        return sensor_x + c * x - s * y, sensor_y + s * x + c * y
+        return laser_point_to_odom(pose, x, y, self.config["lidar"])
 
     def locate_pedestal(self) -> tuple:
         pedestal = self.config["pedestal"]
@@ -492,8 +491,8 @@ class MissionController:
         )
         deadline = time.monotonic() + float(pedestal["scan_timeout_s"])
         last_iteration_stamp = None
-        rate = rospy.Rate(20.0)
-        rospy.loginfo(
+        rate = self._rospy.Rate(20.0)
+        self._rospy.loginfo(
             "scanning continuously for fixed %.0f x %.0f mm pedestal near "
             "odom (%.3f, %.3f)",
             float(fixed["length_m"]) * 1000.0,
@@ -501,7 +500,7 @@ class MissionController:
             expected_x,
             expected_y,
         )
-        while not rospy.is_shutdown() and time.monotonic() < deadline:
+        while not self._rospy.is_shutdown() and time.monotonic() < deadline:
             self.publish_velocity()
             scan = self._scan_snapshot(0.8)
             pose = self._pose_snapshot(0.8).pose
@@ -515,10 +514,7 @@ class MissionController:
                     odom_x, odom_y = self._laser_point_to_odom(
                         pose, detection.center_x, detection.center_y
                     )
-                    fixed_error = math.hypot(
-                        odom_x - expected_x, odom_y - expected_y
-                    )
-                    if fixed_error <= position_tolerance:
+                    if math.hypot(odom_x - expected_x, odom_y - expected_y) <= position_tolerance:
                         accepted_detection = detection
                         break
                 if accepted_detection is not None:
@@ -532,7 +528,7 @@ class MissionController:
                         )
                         if stable_error <= position_tolerance:
                             odom_yaw = (pose.yaw + stable[2]) % math.pi
-                            rospy.loginfo(
+                            self._rospy.loginfo(
                                 "fixed pedestal confirmed at odom (%.3f, %.3f), "
                                 "error %.3f m, yaw %.1f deg",
                                 stable_x,
@@ -548,26 +544,17 @@ class MissionController:
         )
 
     def approach_pose_for_pick(self, target_x: float, target_y: float) -> Pose2D:
-        destination = self.config["destination"]
         return approach_pose_for_pick(
             target_x,
             target_y,
-            Pose2D(
-                float(destination["x"]),
-                float(destination["y"]),
-                float(destination["yaw"]),
-            ),
+            self._destination_pose(),
             self.config["arm"],
         )
 
     def pick_coordinates(self, pose: Pose2D, target_x: float, target_y: float) -> tuple:
         arm = self.config["arm"]
-        x_mm, y_mm, z_mm = arm_pick_coordinates(
-            pose, target_x, target_y, arm
-        )
-        tolerance = float(
-            self.config["fixed_pickup"]["pick_position_tolerance_mm"]
-        )
+        x_mm, y_mm, z_mm = arm_pick_coordinates(pose, target_x, target_y, arm)
+        tolerance = float(self.config["fixed_pickup"]["pick_position_tolerance_mm"])
         alignment_error = math.hypot(
             x_mm - float(arm["pick_x_mm"]),
             z_mm - float(arm["pick_z_mm"]),
@@ -580,32 +567,12 @@ class MissionController:
         self._validate_arm_command(x_mm, y_mm, z_mm)
         return x_mm, y_mm, z_mm
 
-    def _validate_workspace(self, x_mm: float, y_mm: float, z_mm: float) -> None:
-        arm = self.config["arm"]
-        for name, value, limits in (
-            ("X", x_mm, arm["workspace_x_mm"]),
-            ("Y", y_mm, arm["workspace_y_mm"]),
-            ("Z", z_mm, arm["workspace_z_mm"]),
-        ):
-            if not float(limits[0]) <= value <= float(limits[1]):
-                raise MissionAbort(
-                    "arm %s=%.1f mm is outside %s" % (name, value, limits)
-                )
-
     def _validate_arm_command(self, x_mm: float, y_mm: float, z_mm: float) -> None:
         """Reject commands that the calibrated MC02 PICK/PLACE path cannot solve."""
-        self._validate_workspace(x_mm, y_mm, z_mm)
-        arm = self.config["arm"]
-        lift = float(arm["calibration"]["pick_lift_mm"])
-        for label, coordinates in (
-            ("target", (x_mm, y_mm, z_mm)),
-            ("above", (x_mm, y_mm + lift, z_mm)),
-        ):
-            if calibrated_arm_inverse(*coordinates, arm) is None:
-                raise MissionAbort(
-                    "arm command rejected by calibrated firmware at %s=%s"
-                    % (label, tuple(round(value, 2) for value in coordinates))
-                )
+        try:
+            validate_arm_command(x_mm, y_mm, z_mm, self.config["arm"])
+        except ValueError as exc:
+            raise MissionAbort(str(exc)) from exc
 
     def _destination_pose(self) -> Pose2D:
         destination = self.config["destination"]
@@ -621,11 +588,11 @@ class MissionController:
         destination = self._destination_pose()
         nav = self.config["navigation"]
 
-        rospy.loginfo("waiting for /odom and /scan")
+        self._rospy.loginfo("waiting for /odom and /scan")
         self._pose_snapshot(1.0)
         self._scan_snapshot(1.0)
         try:
-            rospy.loginfo(
+            self._rospy.loginfo(
                 "A->B stage start A=(%.2f, %.2f) B=(%.2f, %.2f); "
                 "arm control DISABLED",
                 float(start["x"]),
@@ -633,11 +600,9 @@ class MissionController:
                 destination.x,
                 destination.y,
             )
-            rospy.loginfo(
+            self._rospy.loginfo(
                 "lateral motion: %s",
-                "ENABLED"
-                if bool(nav.get("allow_lateral_motion", True))
-                else "DISABLED",
+                "ENABLED" if bool(nav.get("allow_lateral_motion", True)) else "DISABLED",
             )
             self.navigate_to(
                 destination,
@@ -650,10 +615,8 @@ class MissionController:
                 final_pose.y - destination.y,
             )
             if final_error > float(nav["goal_tolerance"]) * 1.8:
-                raise MissionAbort(
-                    "A->B stage stopped %.3f m from B" % final_error
-                )
-            rospy.loginfo(
+                raise MissionAbort("A->B stage stopped %.3f m from B" % final_error)
+            self._rospy.loginfo(
                 "A->B stage complete at (%.3f, %.3f, %.1f deg); "
                 "arm remained disabled",
                 final_pose.x,
@@ -685,15 +648,13 @@ class MissionController:
         else:
             return
 
-        rospy.loginfo("manual arm command: %s; chassis stopped", label)
+        self._rospy.loginfo("manual arm command: %s; chassis stopped", label)
         try:
-            self.arm.execute(
-                command, timeout=float(arm["command_timeout_s"])
-            )
+            self.arm.execute(command, timeout=float(arm["command_timeout_s"]))
         except MissionAbort as exc:
-            rospy.logwarn("manual arm %s failed: %s", label, exc)
+            self._rospy.logwarn("manual arm %s failed: %s", label, exc)
             return
-        rospy.loginfo("manual arm %s complete", label)
+        self._rospy.loginfo("manual arm %s complete", label)
 
     def run_manual(self) -> None:
         """Run WASD chassis and J/K/L arm control from an interactive terminal."""
@@ -702,16 +663,10 @@ class MissionController:
 
         manual = self.config.get("manual", {})
         forward_speed = float(
-            manual.get(
-                "forward_speed_mps",
-                self.config["navigation"]["max_linear"],
-            )
+            manual.get("forward_speed_mps", self.config["navigation"]["max_linear"])
         )
         lateral_speed = float(
-            manual.get(
-                "lateral_speed_mps",
-                self.config["navigation"]["max_linear"],
-            )
+            manual.get("lateral_speed_mps", self.config["navigation"]["max_linear"])
         )
         control_rate = float(manual.get("control_rate_hz", 20.0))
         pulse_timeout = float(manual.get("key_pulse_timeout_s", 0.60))
@@ -722,11 +677,11 @@ class MissionController:
 
         motion = ManualMotionState(pulse_timeout)
         period = 1.0 / control_rate
-        rospy.loginfo(
+        self._rospy.loginfo(
             "MANUAL mode: W/S forward-back, A/D left-right, "
             "J PICK, K PLACE, L RESET, Space stop, Q quit"
         )
-        rospy.loginfo(
+        self._rospy.loginfo(
             "manual chassis speeds: forward %.3f m/s, lateral %.3f m/s",
             forward_speed,
             lateral_speed,
@@ -737,7 +692,7 @@ class MissionController:
             try:
                 with KeyboardInput() as keyboard:
                     self.publish_velocity()
-                    while not rospy.is_shutdown():
+                    while not self._rospy.is_shutdown():
                         loop_started = time.monotonic()
                         keys = keyboard.read(period)
                         now = time.monotonic()
@@ -749,8 +704,6 @@ class MissionController:
                             if key == "q":
                                 quit_requested = True
                             elif key in ("j", "k", "l"):
-                                # Process at most one edge-triggered arm command
-                                # from a buffered terminal repeat batch.
                                 arm_action = key
                             else:
                                 motion.press(key, now)
@@ -766,9 +719,7 @@ class MissionController:
                             self.publish_velocity()
                             continue
 
-                        vx, vy = motion.velocity(
-                            now, forward_speed, lateral_speed
-                        )
+                        vx, vy = motion.velocity(now, forward_speed, lateral_speed)
                         self.publish_velocity(vx, vy)
                         remaining = period - (time.monotonic() - loop_started)
                         if remaining > 0.0:
@@ -791,23 +742,21 @@ class MissionController:
         approach_safety = float(fixed["approach_safety_distance_m"])
         fine_goal_tolerance = float(fixed["fine_goal_tolerance_m"])
 
-        rospy.loginfo("waiting for /odom and /scan")
+        self._rospy.loginfo("waiting for /odom and /scan")
         self._pose_snapshot(1.0)
         self._scan_snapshot(1.0)
         self.arm.open()
         try:
-            rospy.loginfo(
+            self._rospy.loginfo(
                 "mission start A=(%.2f, %.2f) B=(%.2f, %.2f)",
                 float(start["x"]),
                 float(start["y"]),
                 destination.x,
                 destination.y,
             )
-            rospy.loginfo(
+            self._rospy.loginfo(
                 "lateral motion: %s; fixed pedestal=(%.3f, %.3f) in odom",
-                "ENABLED"
-                if bool(nav.get("allow_lateral_motion", True))
-                else "DISABLED",
+                "ENABLED" if bool(nav.get("allow_lateral_motion", True)) else "DISABLED",
                 float(fixed["x"]),
                 float(fixed["y"]),
             )
@@ -819,7 +768,7 @@ class MissionController:
 
             target_x, target_y, _ = self.locate_pedestal()
             approach = self.approach_pose_for_pick(target_x, target_y)
-            rospy.loginfo(
+            self._rospy.loginfo(
                 "fixed pedestal approach pose=(%.3f, %.3f, %.1f deg)",
                 approach.x,
                 approach.y,
@@ -851,10 +800,8 @@ class MissionController:
             pick_x, pick_y, pick_z = self.pick_coordinates(
                 pick_pose, refined_target_x, refined_target_y
             )
-            self.arm.execute(
-                "PICK %.1f %.1f %.1f" % (pick_x, pick_y, pick_z)
-            )
-            rospy.loginfo("PICK completed; gripper remains closed during return")
+            self.arm.execute("PICK %.1f %.1f %.1f" % (pick_x, pick_y, pick_z))
+            self._rospy.loginfo("PICK completed; gripper remains closed during return")
             self.retreat_from_pickup()
 
             self.navigate_to(
@@ -869,10 +816,8 @@ class MissionController:
             place_y = float(arm["place_y_mm"])
             place_z = float(arm["place_z_mm"])
             self._validate_arm_command(place_x, place_y, place_z)
-            self.arm.execute(
-                "PLACE %.1f %.1f %.1f" % (place_x, place_y, place_z)
-            )
-            rospy.loginfo("mission complete")
+            self.arm.execute("PLACE %.1f %.1f %.1f" % (place_x, place_y, place_z))
+            self._rospy.loginfo("mission complete")
         finally:
             self.publish_velocity()
             self.arm.close()
@@ -928,12 +873,51 @@ class MissionController:
         return result
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--config",
-        default=os.path.join(os.path.dirname(__file__), "mission_config.json"),
-    )
+def _run_arm_cli(config: dict, args: argparse.Namespace) -> int:
+    arm = config["arm"]
+    action = args.arm
+    command = None
+
+    if action in ("pick", "place"):
+        prefix = "pick" if action == "pick" else "place"
+        x_mm = float(arm["%s_x_mm" % prefix]) if args.x is None else args.x
+        y_mm = float(arm["%s_y_mm" % prefix]) if args.y is None else args.y
+        z_mm = float(arm["%s_z_mm" % prefix]) if args.z is None else args.z
+        try:
+            target_angles, above_angles = validate_arm_command(x_mm, y_mm, z_mm, arm)
+        except ValueError as exc:
+            raise MissionAbort(str(exc)) from exc
+        lift = float(arm["calibration"]["pick_lift_mm"])
+        for label, coords, angles in (
+            ("target", (x_mm, y_mm, z_mm), target_angles),
+            ("above", (x_mm, y_mm + lift, z_mm), above_angles),
+        ):
+            print(
+                "%s valid: xyz=(%.1f, %.1f, %.1f) mm "
+                "angles=(%.1f, %.1f, %.1f) deg"
+                % (label, coords[0], coords[1], coords[2], *angles)
+            )
+        command = "%s %.1f %.1f %.1f" % (action.upper(), x_mm, y_mm, z_mm)
+    elif action == "reset":
+        command = "RESET"
+
+    client = ArmClient(arm)
+    try:
+        client.open()
+        if action == "clear":
+            client.clear_state()
+            print("CLEAR DONE")
+        else:
+            client.execute(command, timeout=float(arm["command_timeout_s"]))
+            print("%s DONE" % action.upper())
+    finally:
+        client.close()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", default=DEFAULT_CONFIG_PATH)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--preview", action="store_true", help="passive plan/detection preview")
     mode.add_argument("--execute", action="store_true", help="enable commands for the selected stage")
@@ -941,6 +925,11 @@ def main() -> int:
         "--manual",
         action="store_true",
         help="interactive WASD chassis and J/K/L arm control",
+    )
+    mode.add_argument(
+        "--arm",
+        choices=("pick", "place", "reset", "clear"),
+        help="execute one MC02 arm command without ROS or chassis motion",
     )
     parser.add_argument(
         "--stage",
@@ -951,15 +940,30 @@ def main() -> int:
             "without opening the arm; 'full' runs the entire mission"
         ),
     )
-    args = parser.parse_args()
+    parser.add_argument("--x", type=float, default=None, help="override arm X (mm) for --arm pick/place")
+    parser.add_argument("--y", type=float, default=None, help="override arm Y (mm) for --arm pick/place")
+    parser.add_argument("--z", type=float, default=None, help="override arm Z (mm) for --arm pick/place")
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
     if args.stage != "full" and not args.execute:
         parser.error("--stage requires --execute")
-    if args.manual and args.stage != "full":
-        parser.error("--manual cannot be combined with another --stage")
+    if any(value is not None for value in (args.x, args.y, args.z)) and args.arm not in ("pick", "place"):
+        parser.error("--x/--y/--z require --arm pick or --arm place")
 
-    with open(args.config, "r", encoding="utf-8") as handle:
-        config = json.load(handle)
+    config = load_mission_config(args.config)
 
+    if args.arm is not None:
+        try:
+            return _run_arm_cli(config, args)
+        except MissionAbort as exc:
+            print("arm aborted: %s" % exc, file=sys.stderr)
+            return 2
+
+    rospy, _, _, _ = _require_ros()
     rospy.init_node("mecanum_mission", anonymous=False)
     controller = MissionController(
         config,
@@ -973,7 +977,6 @@ def main() -> int:
             return 0
         if not args.execute:
             rospy.loginfo("PREVIEW mode: /cmd_vel and the arm will not be commanded")
-            # Wait briefly for passive topic data before printing a plan.
             deadline = time.monotonic() + 5.0
             while not rospy.is_shutdown() and time.monotonic() < deadline:
                 with controller.state_lock:
